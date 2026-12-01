@@ -10,6 +10,8 @@
    依存ライブラリなし（fetch のみ）。秘密は Worker の secret（GMAIL_OAUTH_CLIENT_ID / GMAIL_OAUTH_CLIENT_SECRET / GMAIL_OAUTH_REFRESH_TOKEN / TURNSTILE_SECRET_KEY）。
    secret の正本は GitHub Secrets（.github/workflows/contact-worker.yml が配備のたびに宣言的に同期する）。 */
 
+import { recordCase, recordMail, purgeExpired, KEY_RE } from './ledger.js';
+
 const PATH = '/api/contact';
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const GMAIL_SEND_URL = 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send';
@@ -21,6 +23,10 @@ const REQUIRED_ENV = ['TURNSTILE_SECRET_KEY', 'MAIL_TO', 'MAIL_FROM', 'GMAIL_OAU
 export default {
   async fetch(request, env) {
     return handle(request, env, { fetch: (...a) => fetch(...a), now: () => Date.now() });
+  },
+  // 保持期間を過ぎた解決済み案件の本文・連絡先を削除（cron は台帳の binding と同時に設定。§12）
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(purgeExpired(env.LEDGER, Date.now()).then(r => log({ event: 'ledger_purge', ...r })).catch(err => log({ event: 'ledger_purge', ok: false, detail: String(err).slice(0, 200) })));
   }
 };
 
@@ -79,16 +85,25 @@ export async function handle(request, env, deps) {
   }
   if (fields.dry_run === 'token') return json({ ok: true, dry_run: true, verified, codes, client: meta.client, rate_limit: rl.skipped ? 'skipped' : 'ok', google_token: true });
 
-  const copy = await gmailSend(deps, env, buildMime(copyMessage(env, fields, meta, verified, codes, honeypot)));
-  if (!copy.ok) { log({ event: 'contact', ok: false, error: 'send', stage: copy.stage || 'copy', status: copy.status, detail: copy.detail, ray: meta.ray }); return json({ ok: false, error: 'send', stage: copy.stage || 'copy', detail: shortCode(copy.detail) }, 502); }
+  // 受付台帳（binding LEDGER があるとき）: 受付を確定してから送る。同じ送信操作の再到着は同じ受付番号を返し、メールを再送しない（§12）
+  const ledger = await recordCase(env.LEDGER, fields, { now: deps.now(), verified, honeypot, rand: deps.rand });
+  if (ledger.conflict) { log({ event: 'contact', ok: false, error: 'conflict', ray: meta.ray }); return json({ ok: false, error: 'conflict' }, 409); }
+  if (ledger.error) log({ event: 'contact', warn: 'ledger_error', detail: ledger.error, ray: meta.ray });
+  const receipt = ledger.stored ? ledger.receipt : undefined;
+  if (ledger.duplicate && !ledger.resend) { log({ event: 'contact', ok: true, duplicate: true, receipt, ray: meta.ray }); return json({ ok: true, verified, receipt, duplicate: true }); }
+
+  const copy = await gmailSend(deps, env, buildMime(copyMessage(env, fields, meta, verified, codes, honeypot, receipt)));
+  if (receipt) await recordMail(env.LEDGER, receipt, deps.now(), copy);
+  if (!copy.ok) { log({ event: 'contact', ok: false, error: 'send', stage: copy.stage || 'copy', status: copy.status, detail: copy.detail, receipt, ray: meta.ray }); return json({ ok: false, error: 'send', stage: copy.stage || 'copy', detail: shortCode(copy.detail) }, 502); }
+  if (ledger.duplicate) { log({ event: 'contact', ok: true, duplicate: true, resent_copy: true, receipt, ray: meta.ray }); return json({ ok: true, verified, receipt, duplicate: true }); }
   let confirmation = { ok: false, id: '' };
   if (verified) {   // 送信者への確認メールは、送信者が実在の人であることが確認できたときだけ（未確認の宛先へ自動返信しない）
     confirmation = await gmailSend(deps, env, buildMime(confirmationMessage(env, fields, meta)));
     if (!confirmation.ok) log({ event: 'contact', ok: true, confirmation: false, status: confirmation.status, detail: confirmation.detail, ray: meta.ray });
   }
   // gmail_copy / gmail_confirmation = Gmail が受理して「送信済み」に保存したメッセージ ID（送達の一次証拠）
-  log({ event: 'contact', ok: true, verified, codes, client: meta.client, honeypot, confirmation: confirmation.ok, gmail_copy: copy.id, gmail_confirmation: confirmation.id || '', auth: authMode(env), type: fields.type, country: meta.country, ray: meta.ray, ms: deps.now() - started });
-  return json({ ok: true, verified, confirmation: confirmation.ok });
+  log({ event: 'contact', ok: true, verified, codes, client: meta.client, honeypot, confirmation: confirmation.ok, gmail_copy: copy.id, gmail_confirmation: confirmation.id || '', auth: authMode(env), type: fields.type, country: meta.country, receipt, ledger: ledger.stored ? 'stored' : (ledger.skipped ? 'none' : 'error'), ray: meta.ray, ms: deps.now() - started });
+  return json({ ok: true, verified, confirmation: confirmation.ok, receipt });
 }
 
 /* ---------- 検証 ---------- */
@@ -112,6 +127,8 @@ export function validate(data) {
   take('message', { required: true, multiline: true });
   take('turnstile');
   take('website');
+  // 送信操作ごとのキー（任意）。形式が違えば無視する（拒否しない）。§12
+  fields.submission_key = typeof data.submission_key === 'string' && KEY_RE.test(data.submission_key) ? data.submission_key : '';
   if (fields.email && !errors.includes('email') && !EMAIL_RE.test(fields.email)) errors.push('email');
   // 診断情報（フォーム側の Turnstile 状態）と dry_run は任意。型が違っても拒否せず無視する
   const c = data.client && typeof data.client === 'object' && typeof data.client.turnstile === 'string' ? data.client.turnstile : '';
@@ -201,11 +218,12 @@ async function gmailSend(deps, env, mime, retried = false) {
 
 /* ---------- メール本文 ---------- */
 
-function copyMessage(env, f, meta, verified, codes, honeypot) {
+function copyMessage(env, f, meta, verified, codes, honeypot, receipt) {
   const text = [
     verified ? '[REYZ お問い合わせ]' : '[REYZ お問い合わせ]（未検証: ボット対策の照合なし。差出人アドレスは未確認のため、返信前に内容を確認してください）',
     honeypot ? '（注: 隠しフィールドに値が入っていました。ブラウザの自動入力の可能性が高いですが、内容を確認してください）' : null,
     `受付: ${meta.at}`,
+    receipt ? `受付番号: ${receipt}` : null,
     `ご用件: ${f.type}`,
     `お名前: ${f.name}`,
     f.person ? `ご担当者: ${f.person}` : null,
