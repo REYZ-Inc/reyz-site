@@ -101,7 +101,7 @@ AI は秘密の値を持たない。読むのは配備結果・記録・e2e の�
 ## 8. 意図的に含めないもの
 
 - staging 環境の常設（CI 内起動で代替。理由: 本番ドメインに試験用の入口を置かない、費用と名前を増やさない）
-- 受信箱の自動検査（AI にメール読み取り権限を渡さない。必要なら専用受信箱と限定権限を別途設計）
+- 受信箱の自動検査（AI にメール読み取り権限を渡さない。専用の受付台帳と担当画面で扱う: §12）
 - 鍵なし認証（Cloudflare Workers → Google では不可。ローテーションで代替）
 
 ## 9. 運用手順
@@ -120,6 +120,8 @@ ADR-0001（Cloudflare 出口）、0003（プロビジョニング層）、0004�
 
 ## 11. 変更履歴
 
+- 2026-12-01 v3.0: 受付台帳（D1）と担当画面の段階1（ADR-0017、§12）。Worker は binding `LEDGER` があるとき受付を確定してから受付番号を返し、同じ送信操作の再到着でメールを再送しない。binding が無ければ従来動作。
+
 - 2026-09-29 v1: 初版。障害（`#turnstile` id 衝突、`turnstile.ready()`）を機に、PR 関門を CI 内フルスタック化。
 - 2026-09-29 v2: 送信主体を `no-reply@` 実ユーザーに分離し、ドメイン全体の委任を OAuth 同意に置き換え（ADR-0007）。Worker の secret を GitHub Secrets から宣言的に同期。段階 2（MTA-STS / TLS-RPT / Postmaster Tools / security.txt）と段階 3（証跡の日次保管、AI 専用 GitHub App）は次版。
 - 2026-09-30 v2.1: OAuth へ切替完了（実送信で差出人・受信トレイ・記録を確認）。サービスアカウント経路を Worker・workflow から削除。secret 同期を完全宣言型（管理対象外の削除）に。記録に認証方式 `auth`。同意を個人口座で行った事故（`docs/incidents/2026-09-30-…`）の再発防止として同意の自動化を ADR-0008 で扱う。
@@ -127,3 +129,19 @@ ADR-0001（Cloudflare 出口）、0003（プロビジョニング層）、0004�
 - 2026-09-30 v2.4: 前提の検査 `ops-check`（`infra/ops/check.mjs`）: 1 回設定の完了確認と週 1 の定期確認を、何も変更しない検査で機械化（Cloudflare トークンの権限、Turnstile 秘密キー、OAuth クライアント・リダイレクト URI・シークレット、リフレッシュトークンと同意した口座、GitHub App の鍵・権限・インストール先、受け取りページの公開値）。
 - 2026-09-30 v2.3: 段階 0 の強化（ADR-0009 段階 0）: PKCE（RFC 9700 の推奨。貼る文字列に verifier を同梱し手順は不変）、本番 e2e を `dry_run='token'` にして毎日実行（同意の失効を送信前に検知）、Turnstile 回転の無人化（`turnstile-rotate`）、全アクションの SHA 固定＋Dependabot、OpenSSF Scorecard の常設、`contact-worker` の起動条件に関門が読む全ファイルを追加、運用 workflow 共通スクリプト `infra/ops/`。
 - 2026-09-30 v2.2: 同意の自動化（ADR-0008）: 受け取りページ `site/oauth/callback.html`、`infra/oauth/consent.mjs`、workflow `oauth-consent`（口座の機械検証・Secret 更新・配備・旧トークン失効・issue への記録）、GitHub App「REYZ Ops」。Worker は Gmail の 401 で 1 回だけ取り直す。要件 R8 を追加。
+
+## 12. 受付台帳と担当画面（v3 段階1、ADR-0017）
+
+CEO 承認（2026-12-01）の合意案・段階1。AI は使わない。
+
+| 項目 | 内容 |
+|---|---|
+| 正本 | Cloudflare D1（binding `LEDGER`）。表 `cases`（受付）と `case_events`（監査イベント）。定義は `workers/contact/migrations/0001_ledger.sql` |
+| 確定 | 受付と `received` イベントを `batch`（1 トランザクション）で確定してから受付番号 `R-YYYYMMDD-XXXXXXXX` を返す。控えメールの結果（`accepted:<Gmail ID>` / `failed` / `unknown`）を追記する。Gmail の受理は受信トレイ到達とは別 |
+| 重複 | フォームが送信操作ごとに `submission_key`（16〜64 文字、英数 `_-`）を送る。同じキー・同じ内容 → 同じ受付番号、メールを再送しない。控えが明示的に失敗していた場合だけ控えを送り直す（`unknown` は送信済みの可能性があるため送らない）。同じキーで内容が違う → 409 `conflict`。並行到着は UNIQUE 制約で 1 件に確定（`CONTACT-RECEIPT-01` の受付側の解） |
+| 台帳の障害 | 台帳に書けなくても、メールで受付を続ける（`ledger_error` をログ）。binding が無い環境は従来動作 |
+| 個人情報 | 本文・連絡先は台帳にだけ保存し、ログに書かない。解決後 90 日で本文・連絡先を消す（`scheduled` の `purgeExpired`。行と `purged` イベントは残す） |
+| 担当画面 | `/desk`。Cloudflare Access（Google Workspace SSO・多要素認証）＋ Worker 側の JWT 検証。一覧・割当・返信・完了・期限超過通知。次の PR |
+| 控えの縮小 | 担当画面の稼働後、`contact@` への控えは受付番号・種別・担当画面へのリンクのみにする |
+
+導入の順序: (a) Worker の台帳対応（済、この版） → (b) D1 作成・移行・binding・cron（ロウ: D1 の作成権限が要る） → (c) フォームの `submission_key` と受付番号表示 → (d) 担当画面（ロウ: Access アプリケーションの作成）。
