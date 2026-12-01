@@ -1,0 +1,126 @@
+# REYZ LINE 受け口 Worker（workers/line → Cloudflare Workers、reyz.inc/api/line/*）の関門。手順: workers/line/README.md
+#
+# PR   : line-tests（自己テスト + wrangler dry-run、認証不要）
+#        line-stack（CI 内で Worker を起動し、health → ready / 署名なし・違う署名 → 401 / HØLY 以外の送信 → 200 で外部呼び出しなし / push の鍵違い → 401 を実機で確認）
+# main : deploy（deploy → GitHub Secrets の 6 項目を Worker secret へ宣言的に同期 → 疎通: health が 200）。environment `cloudflare`
+#        秘密が 1 つでも未設定なら ready=false で、Webhook は 503 を返し何もしない（Fail-Closed）
+name: line-worker
+on:
+  pull_request:
+    paths: ['workers/line/**', '.github/workflows/line-worker.yml']
+  push:
+    branches: [main]
+    paths: ['workers/line/**', '.github/workflows/line-worker.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: line-worker-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  WRANGLER_VERSION: "4.142.0"
+jobs:
+  line-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults: { run: { working-directory: workers/line } }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with: { node-version: 22 }
+      - name: self-test（ネットワーク不要。LINE と Claude の API は差し替え）
+        run: node --test
+      - name: wrangler config / bundle check（dry-run、認証不要）
+        run: npx --yes wrangler@${WRANGLER_VERSION} deploy --dry-run --outdir /tmp/wr-out
+        env: { WRANGLER_SEND_METRICS: "false" }
+
+  line-stack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with: { node-version: 22 }
+      - name: Worker を起動（鍵はダミー。外部の API は呼ばない経路だけを確かめる。ログには出さない）
+        working-directory: workers/line
+        env: { WRANGLER_SEND_METRICS: "false" }
+        run: |
+          {
+            printf 'LINE_CHANNEL_SECRET=ci-dummy-secret\n'
+            printf 'LINE_CHANNEL_ACCESS_TOKEN=ci-dummy\n'
+            printf 'OWNER_USER_ID=U00000000000000000000000000000001\n'
+            printf 'CLAUDE_ROUTINE_ID=trig_ci\n'
+            printf 'CLAUDE_ROUTINE_TOKEN=ci-dummy\n'
+            printf 'PUSH_TOKEN=ci-dummy-push\n'
+          } > .dev.vars
+          nohup npx --yes wrangler@${WRANGLER_VERSION} dev --port 8789 --ip 127.0.0.1 --log-level warn > /tmp/wrangler-dev.log 2>&1 &
+          for i in $(seq 1 60); do sleep 1; curl -s -o /dev/null http://127.0.0.1:8789/api/line/health && break; done
+      - name: health → ready / 署名なし・違う署名 → 401 / HØLY 以外 → 200 / push の鍵違い → 401
+        run: |
+          set -euo pipefail
+          B=http://127.0.0.1:8789/api/line
+          h=$(curl -sS "$B/health"); echo "health: $h"; echo "$h" | grep -q '"ready":true'
+          body='{"destination":"Ubot","events":[{"type":"message","replyToken":"r","timestamp":0,"source":{"type":"user","userId":"U00000000000000000000000000000002"},"message":{"id":"1","type":"text","text":"x"},"deliveryContext":{"isRedelivery":false}}]}'
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d "$body" "$B/webhook"); echo "no signature: $code"; test "$code" = "401"
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -H 'x-line-signature: AAAA' -d "$body" "$B/webhook"); echo "bad signature: $code"; test "$code" = "401"
+          sig=$(printf '%s' "$body" | openssl dgst -sha256 -hmac 'ci-dummy-secret' -binary | base64)
+          code=$(curl -sS -o /tmp/w.json -w '%{http_code}' -H 'Content-Type: application/json' -H "x-line-signature: $sig" -d "$body" "$B/webhook"); echo "not owner: $code $(cat /tmp/w.json)"; test "$code" = "200"
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer wrong' -d '{"text":"x"}' "$B/push"); echo "push wrong key: $code"; test "$code" = "401"
+          code=$(curl -sS -o /dev/null -w '%{http_code}' "$B/webhook"); echo "GET webhook: $code"; test "$code" = "405"
+      - name: 後始末
+        if: always()
+        run: pkill -f 'wrangler dev' || true; rm -f workers/line/.dev.vars
+
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: [line-tests, line-stack]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: cloudflare
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with: { node-version: 22 }
+      - name: deploy
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_WORKERS_TOKEN }}
+          accountId: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: workers/line
+          wranglerVersion: ${{ env.WRANGLER_VERSION }}
+        env:
+          WRANGLER_SEND_METRICS: "false"
+      - name: Worker の secret を GitHub Secrets と宣言的に同期（6 項目。値があれば設定・空なら削除。Worker にだけある secret は削除）
+        working-directory: workers/line
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_WORKERS_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          LINE_CHANNEL_SECRET: ${{ secrets.LINE_CHANNEL_SECRET }}
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          OWNER_USER_ID: ${{ secrets.LINE_OWNER_USER_ID }}
+          CLAUDE_ROUTINE_ID: ${{ secrets.CLAUDE_ROUTINE_ID }}
+          CLAUDE_ROUTINE_TOKEN: ${{ secrets.CLAUDE_ROUTINE_TOKEN }}
+          PUSH_TOKEN: ${{ secrets.LINE_PUSH_TOKEN }}
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          npx --yes wrangler@${WRANGLER_VERSION} secret list --format json > /tmp/current.raw
+          python3 -c "import json,sys; t=open('/tmp/current.raw').read(); i=t.find('['); j=t.rfind(']'); json.dump(json.loads(t[i:j+1]) if i >= 0 else [], sys.stdout)" > /tmp/current.json
+          jq -n --slurpfile cur /tmp/current.json '
+            ["LINE_CHANNEL_SECRET","LINE_CHANNEL_ACCESS_TOKEN","OWNER_USER_ID","CLAUDE_ROUTINE_ID","CLAUDE_ROUTINE_TOKEN","PUSH_TOKEN"] as $k
+            | [$ENV.LINE_CHANNEL_SECRET, $ENV.LINE_CHANNEL_ACCESS_TOKEN, $ENV.OWNER_USER_ID, $ENV.CLAUDE_ROUTINE_ID, $ENV.CLAUDE_ROUTINE_TOKEN, $ENV.PUSH_TOKEN] as $v
+            | ([range($k|length)] | map({key: $k[.], value: (if ($v[.] // "") == "" then null else $v[.] end)}))
+              + ([$cur[0][]?.name] | map(select(. as $n | $k | index($n) | not)) | map({key: ., value: null}))
+            | from_entries' > /tmp/secrets.json
+          echo "::notice title=line-worker secrets::set=$(jq -r 'to_entries | map(select(.value != null) | .key) | join(",")' /tmp/secrets.json) delete=$(jq -r 'to_entries | map(select(.value == null) | .key) | join(",")' /tmp/secrets.json)"
+          npx --yes wrangler@${WRANGLER_VERSION} secret bulk /tmp/secrets.json
+          rm -f /tmp/secrets.json /tmp/current.json /tmp/current.raw
+      - name: 配備後の疎通（health が 200。ready=false なら秘密が未設定＝Webhook は何もしない）
+        run: |
+          for i in $(seq 1 12); do
+            code=$(curl -sS -o /tmp/h.json -w '%{http_code}' https://reyz.inc/api/line/health || echo 000)
+            echo "try $i: GET https://reyz.inc/api/line/health -> $code $(cat /tmp/h.json 2>/dev/null)"
+            [ "$code" = "200" ] && break
+            sleep 10
+          done
+          test "$code" = "200"
+          if grep -q '"ready":true' /tmp/h.json; then echo "::notice title=line-worker deploy::ready=true"; else echo "::warning title=line-worker deploy::ready=false（GitHub Secrets の 6 項目のどれかが未設定）"; fi

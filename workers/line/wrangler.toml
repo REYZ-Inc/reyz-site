@@ -1,0 +1,16 @@
+# REYZ LINE 受け口 Worker（reyz.inc/api/line/*）。CEO の LINE から Claude の作業を即時に起動する社内用。配備は .github/workflows/line-worker.yml（main へのマージで自動）。
+# 秘密（LINE_CHANNEL_SECRET / LINE_CHANNEL_ACCESS_TOKEN / OWNER_USER_ID / CLAUDE_ROUTINE_ID / CLAUDE_ROUTINE_TOKEN / PUSH_TOKEN）はここに書かず、
+# workflow が GitHub Secrets から Worker の secret として宣言的に同期する（GitHub Secrets が正本）。1 つでも欠けると ready=false で何もしない（Fail-Closed）。
+# ルート: reyz.inc/api/* は問い合わせ Worker（reyz-contact）が持つ。Cloudflare は「より具体的なルートが勝つ」ため、/api/line* はこの Worker が受ける。
+name = "reyz-line"
+main = "src/index.js"
+compatibility_date = "2026-09-01"
+workers_dev = false      # *.workers.dev では公開しない（reyz.inc/api/line/* のみ）
+preview_urls = false
+
+routes = [
+  { pattern = "reyz.inc/api/line*", zone_name = "reyz.inc" },
+]
+
+[observability]
+enabled = true           # Workers Logs（メッセージ本文は記録しない。種別・結果・文字数・所要時間のみ）

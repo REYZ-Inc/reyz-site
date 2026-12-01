@@ -1,0 +1,9 @@
+{
+  "name": "reyz-line-worker",
+  "private": true,
+  "type": "module",
+  "description": "reyz.inc/api/line — CEO の LINE から Claude の作業を即時に起動する社内用の受け口 Worker（依存なし）",
+  "scripts": {
+    "test": "node --test"
+  }
+}
