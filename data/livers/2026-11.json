@@ -1,0 +1,126 @@
+{
+ "month": "2026-11",
+ "source": "TikTok LIVE Backstage（クリエイターデータ）",
+ "period_utc": [
+  "2026-11-01",
+  "2026-11-30"
+ ],
+ "captured_on": "2026-12-06",
+ "threshold_hours": 100,
+ "members_listed_in_backstage": 158,
+ "note": "diamonds は Backstage の表示値（上 3〜4 桁に丸められた値）。name と avatar は captured_on 時点の TikTok 公開プロフィール。",
+ "livers": [
+  {
+   "id": "keika_1004",
+   "name": "けけけーか",
+   "diamonds": 11510000,
+   "hours": 163.7,
+   "avatar": "keika_1004.jpg"
+  },
+  {
+   "id": "0728i2",
+   "name": "ほの🕊️🔔",
+   "diamonds": 10840000,
+   "hours": 262.2,
+   "avatar": "0728i2.jpg"
+  },
+  {
+   "id": "naotini112",
+   "name": "なお🐩💎",
+   "diamonds": 9220000,
+   "hours": 165.1,
+   "avatar": "naotini112.jpg"
+  },
+  {
+   "id": "ai___620",
+   "name": "あいちん🩵🪽",
+   "diamonds": 2960000,
+   "hours": 128.3,
+   "avatar": "ai___620.jpg"
+  },
+  {
+   "id": "vera40647",
+   "name": "べらねぇ👿❤️‍🔥",
+   "diamonds": 2590000,
+   "hours": 266.3,
+   "avatar": "vera40647.jpg"
+  },
+  {
+   "id": "rqqqqqmen",
+   "name": "M I K U🍜👾",
+   "diamonds": 2020000,
+   "hours": 114.2,
+   "avatar": "rqqqqqmen.jpg"
+  },
+  {
+   "id": "mi____kkk",
+   "name": "おもち🐻🥨",
+   "diamonds": 2010000,
+   "hours": 148.3,
+   "avatar": "mi____kkk.jpg"
+  },
+  {
+   "id": "m153088",
+   "name": "MIKU。",
+   "diamonds": 1700000,
+   "hours": 166.2,
+   "avatar": "m153088.jpg"
+  },
+  {
+   "id": "n__pe5",
+   "name": "なぺ🦥🩵",
+   "diamonds": 1520000,
+   "hours": 103.1,
+   "avatar": "n__pe5.jpg"
+  },
+  {
+   "id": "mizukimarimari",
+   "name": "Mari🌟🧜🏻‍♀️水城まり",
+   "diamonds": 1210000,
+   "hours": 105.0,
+   "avatar": "mizukimarimari.jpg"
+  },
+  {
+   "id": "rrr__3121",
+   "name": "りンか👸💖",
+   "diamonds": 1080000,
+   "hours": 101.8,
+   "avatar": "rrr__3121.jpg"
+  },
+  {
+   "id": "tomatocha_n",
+   "name": "とまとちゃん",
+   "diamonds": 1070000,
+   "hours": 126.8,
+   "avatar": "tomatocha_n.jpg"
+  },
+  {
+   "id": "sutera8787",
+   "name": "мaya🌼🩵",
+   "diamonds": 972400,
+   "hours": 110.2,
+   "avatar": "sutera8787.jpg"
+  },
+  {
+   "id": "iam_aoao",
+   "name": "AO🌈",
+   "diamonds": 962740,
+   "hours": 108.0,
+   "avatar": "iam_aoao.jpg"
+  },
+  {
+   "id": "nanariss4007",
+   "name": "Nana☺︎🌺🐿️",
+   "diamonds": 642300,
+   "hours": 113.6,
+   "avatar": "nanariss4007.jpg"
+  },
+  {
+   "id": "aipi.komekome",
+   "name": "あい🍚⛳️",
+   "diamonds": 534130,
+   "hours": 118.7,
+   "avatar": "aipi.komekome.jpg"
+  }
+ ]
+}
