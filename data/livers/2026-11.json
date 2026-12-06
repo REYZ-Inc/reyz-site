@@ -1,13 +1,13 @@
 {
  "month": "2026-11",
- "source": "TikTok LIVE Backstage（クリエイターデータ）",
+ "source": "TikTok LIVE Backstage（クリエイターデータ）REYZ STUDIO 全員 158件 ＋ /（スラッシュ）グループ未所属 59件",
  "period_utc": [
   "2026-11-01",
   "2026-11-30"
  ],
  "captured_on": "2026-12-06",
  "threshold_hours": 100,
- "members_listed_in_backstage": 158,
+ "members_listed_in_backstage": 217,
  "note": "diamonds は Backstage の表示値（上 3〜4 桁に丸められた値）。name と avatar は captured_on 時点の TikTok 公開プロフィール。",
  "livers": [
   {
@@ -60,6 +60,13 @@
    "avatar": "mi____kkk.jpg"
   },
   {
+   "id": "areumsak1",
+   "name": "🤍saki💎🦢",
+   "diamonds": 1740000,
+   "hours": 165.6,
+   "avatar": "areumsak1.jpg"
+  },
+  {
    "id": "m153088",
    "name": "MIKU。",
    "diamonds": 1700000,
@@ -79,6 +86,20 @@
    "diamonds": 1210000,
    "hours": 105.0,
    "avatar": "mizukimarimari.jpg"
+  },
+  {
+   "id": "m.manya77",
+   "name": "まにゃ🖤🪽ﾏｽﾀｰｽﾞ",
+   "diamonds": 1140000,
+   "hours": 132.1,
+   "avatar": "m.manya77.jpg"
+  },
+  {
+   "id": "helenakisaki",
+   "name": "黒咲女帝(HELENA)⚜️",
+   "diamonds": 1110000,
+   "hours": 165.6,
+   "avatar": "helenakisaki.jpg"
   },
   {
    "id": "rrr__3121",

@@ -27,16 +27,18 @@ Backstage の利用規約は自動スクリプトでの取得を禁じている�
 指示を受けたら、まず前月の末日（UTC）の値が入っているかを画面で確かめる。入っていなければ CEO にそう伝え、次の指示を待つ。
 
 
-1. **Backstage を読む。** TikTok LIVE Backstage の「クリエイターデータ」を、対象月の 1 日〜末日（UTC）で開く。
+1. **Backstage を読む（2 つとも）。** 対象は「REYZ Inc. 直ライバー」＝ REYZ STUDIO の Backstage の全員 ＋ 「/（スラッシュ）」の Backstage のグループ未所属（二次代理店に属さない直属）のライバー（2026-12-04 CEO 確定）。
+   どちらも「クリエイターデータ」を対象月の 1 日〜末日（UTC）で開く。/ は URL に `groupID=0` を付ける（例 `/portal/data/data/?anchorID=&groupID=0&startTime=…&endTime=…`）。
+   2026-11 分は当初 REYZ STUDIO だけを読み、/ の直属 3 人が漏れた（2026-12-06 CEO 指摘で是正）。
    全ページを読み、全員分の「ユーザー ID・ダイヤモンドの合計数・LIVE時間」を `raw.json` にする（絞り込まない）。
-   一覧の件数（「158件のうち…」）を控える。
+   両方の一覧の件数（「158件のうち…」「59件のうち…」）を控え、raw.json には両方の全行を入れる。
 2. **プロフィールを読む。** 100 時間以上の人それぞれの TikTok 公開プロフィールを開き、
    表示名を `avatars/names.json` に、プロフィール画像を `avatars/<ユーザーID>.jpg` に保存する。
    開いたページの URL と表示名が、その人のユーザー ID のものであることを 1 人ずつ確かめる。
 3. **名簿を作る。**
 
    ```
-   python3 tools/livers_month.py 2026-11 raw.json avatars/ --captured-on 2026-12-01 --members 158
+   python3 tools/livers_month.py 2026-11 raw.json avatars/ --captured-on 2026-12-01 --members 217   # 2 つの一覧の合計件数
    ```
 
    出力された一覧（順位・ID・ダイヤモンド・時間・名前）を Backstage の画面と見比べる。
