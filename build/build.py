@@ -882,7 +882,8 @@ page('contact.html', 'Contact — REYZ Inc.', 'REYZ Inc. へのお問い合わ�
 # ------------------------------------------------------------------ LEGAL
 # LEGAL（作品例ページは 2026-10-27 CEO「作品例を記載しない」により廃止。旧 URL /works は /creative への静的転送）
 # ------------------------------------------------------------------ /livers  REYZ STUDIO のライバー（月次の名簿）
-# 2026-11-21 CEO 指示: 月に 100 時間以上配信したライバーだけを、その月の獲得ダイヤモンドの多い順に載せる。
+# 2026-11-21 CEO 指示: その月の獲得ダイヤモンドの多い順に載せる。2026-12-06 CEO 決定で、配信時間に関係なくダイヤ順に並べ、
+# 月に 100 時間以上配信した人のうちダイヤが最も少ない人の順位までを全員載せる（data の rule=diamond_rank_until_last_threshold）。
 # 見出しは「先月」と書かず年月で示す。ダイヤモンド数と配信時間を載せ、法定通貨に換算した金額は載せない。
 # アイコンは 1 位が最大、2 位、3 位と小さくなり、4〜10 位、11〜20 位…と 10 人ごとに一段小さくする。押すと本人の TikTok が開く。
 # 正本は data/livers/YYYY-MM.json（1 か月 1 ファイル）。最新の月だけをページにする。更新手順: docs/livers-monthly-update.md
@@ -894,7 +895,10 @@ def _load_livers():
     # Fail-Closed: 条件に合わない名簿ではページを作らない
     if os.path.basename(files[-1]) != d['month'] + '.json': raise SystemExit('livers: ファイル名と month が一致しません')
     if not L: raise SystemExit('livers: 掲載対象が 0 人です')
-    if any(x['hours'] < th for x in L): raise SystemExit(f'livers: 配信 {th} 時間未満の人が含まれています')
+    if d.get('rule') == 'diamond_rank_until_last_threshold':
+        # 2026-12-06 CEO: 配信時間に関係なくダイヤ順。最後の 1 人は必ず基準時間以上（そこが掲載の下限）
+        if L[-1]['hours'] < th: raise SystemExit(f'livers: 最後の人が配信 {th} 時間未満です（下限の決まりに反する）')
+    elif any(x['hours'] < th for x in L): raise SystemExit(f'livers: 配信 {th} 時間未満の人が含まれています')
     if [x['diamonds'] for x in L] != sorted((x['diamonds'] for x in L), reverse=True): raise SystemExit('livers: ダイヤモンドの多い順に並んでいません')
     if len({x['id'] for x in L}) != len(L): raise SystemExit('livers: id が重複しています')
     for x in L:
@@ -921,12 +925,13 @@ _lv_groups = _lv_group('livers-top', 1, 3, '1位から3位') + ''.join(_lv_group
 _lv_end = str(int(_LV['period_utc'][1].split('-')[2])) + '日'
 _lv_note = ('          <div class="livers-note">\n'
             f'            <p>数字は TikTok LIVE Backstage（事務所向けの公式管理画面）の {_lv_label}1日〜{_lv_end}の記録です。ダイヤモンド数は「万」未満を四捨五入しています。</p>\n'
-            f'            <p>アカウント名とアイコンは、{_LV["captured_on"].replace("-", "/")} 時点の本人のTikTokプロフィールです。</p>\n'
+            + (f'            <p>掲載は、月に{_LV["threshold_hours"]}時間以上配信したライバーが入る順位までです。</p>\n' if _LV.get('rule') == 'diamond_rank_until_last_threshold' else '')
+            + f'            <p>アカウント名とアイコンは、{_LV["captured_on"].replace("-", "/")} 時点の本人のTikTokプロフィールです。</p>\n'
             '          </div>\n')
-livers = (title_chapter('line', 'REY<span class="z">Z</span> STUDIO', _lv_label, f'月に{_LV["threshold_hours"]}時間以上配信したライバー {len(_LV["livers"])}人。獲得ダイヤモンドの多い順です。', lead2='アイコンを押すと、本人のTikTokが開きます。')
+livers = (title_chapter('line', 'REY<span class="z">Z</span> STUDIO', _lv_label, (f'獲得ダイヤモンドの多い順に {len(_LV["livers"])}人。' if _LV.get('rule') == 'diamond_rank_until_last_threshold' else f'月に{_LV["threshold_hours"]}時間以上配信したライバー {len(_LV["livers"])}人。獲得ダイヤモンドの多い順です。'), lead2='アイコンを押すと、本人のTikTokが開きます。')
           + '    <section class="section" id="roster">\n      <div class="wrap"><div class="section-text">\n          <h2 class="sr-only">' + _lv_label + 'のライバー</h2>\n' + _lv_groups + _lv_note
           + '          <p class="more"><a class="go" href="creator.html">クリエイターの方へ</a></p>\n      </div></div>\n    </section>\n')
-page('livers.html', f'REYZ STUDIO {_lv_label} — REYZ Inc.', f'REYZ STUDIOで{_lv_label}に{_LV["threshold_hours"]}時間以上配信したライバー{len(_LV["livers"])}人。獲得ダイヤモンド数と配信時間を、TikTok公式の管理画面の記録から掲載。', livers, current='creator.html')
+page('livers.html', f'REYZ STUDIO {_lv_label} — REYZ Inc.', (f'REYZ STUDIOの{_lv_label}の獲得ダイヤモンド順位（{len(_LV["livers"])}人）。獲得ダイヤモンド数と配信時間を、TikTok公式の管理画面の記録から掲載。' if _LV.get('rule') == 'diamond_rank_until_last_threshold' else f'REYZ STUDIOで{_lv_label}に{_LV["threshold_hours"]}時間以上配信したライバー{len(_LV["livers"])}人。獲得ダイヤモンド数と配信時間を、TikTok公式の管理画面の記録から掲載。'), livers, current='creator.html')
 
 legal_grid = f'''<div class="legal-grid reveal">
           <div class="legal-block">

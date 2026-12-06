@@ -36,7 +36,11 @@ for f in files:
     check(f'{tag}: ファイル名と month が一致', tag == m + '.json', m)
     check(f'{tag}: 基準は 100 時間', th == 100, th)
     check(f'{tag}: 1 人以上', len(L) >= 1)
-    check(f'{tag}: 全員が基準時間以上', all(x['hours'] >= th for x in L), [x['id'] for x in L if x['hours'] < th])
+    if d.get('rule') == 'diamond_rank_until_last_threshold':
+        # 2026-12-06 CEO: 配信時間に関係なくダイヤ順。最後の 1 人が基準時間以上（掲載の下限）
+        check(f'{tag}: 最後の人が基準時間以上（掲載の下限）', bool(L) and L[-1]['hours'] >= th, L[-1]['id'] if L else None)
+    else:
+        check(f'{tag}: 全員が基準時間以上', all(x['hours'] >= th for x in L), [x['id'] for x in L if x['hours'] < th])
     check(f'{tag}: ダイヤモンドの多い順', [x['diamonds'] for x in L] == sorted((x['diamonds'] for x in L), reverse=True))
     check(f'{tag}: id が重複しない', len({x['id'] for x in L}) == len(L))
     check(f'{tag}: id の形式', all(re.fullmatch(r'[A-Za-z0-9._]{2,24}', x['id']) for x in L))
