@@ -138,10 +138,11 @@ CEO 承認（2026-12-01）の合意案・段階1。AI は使わない。
 |---|---|
 | 正本 | Cloudflare D1（binding `LEDGER`）。表 `cases`（受付）と `case_events`（監査イベント）。定義は `workers/contact/migrations/0001_ledger.sql` |
 | 確定 | 受付と `received` イベントを `batch`（1 トランザクション）で確定してから受付番号 `R-YYYYMMDD-XXXXXXXX` を返す。控えメールの結果（`accepted:<Gmail ID>` / `failed` / `unknown`）を追記する。Gmail の受理は受信トレイ到達とは別 |
-| 重複 | フォームが送信操作ごとに `submission_key`（16〜64 文字、英数 `_-`）を送る。同じキー・同じ内容 → 同じ受付番号、メールを再送しない。控えが明示的に失敗していた場合だけ控えを送り直す（`unknown` は送信済みの可能性があるため送らない）。同じキーで内容が違う → 409 `conflict`。並行到着は UNIQUE 制約で 1 件に確定（`CONTACT-RECEIPT-01` の受付側の解） |
+| 重複 | フォームが確認ごとに `submission_key`（16〜64 文字、英数 `_-`）を送る。同じキー・同じ内容 → 同じ受付番号、メールを再送しない。重複照会は読むだけでレート制限より前に行う（再到着を 429 にしない）。控えは `pending`（未着手）か `failed` のときだけ、条件付き UPDATE で送信権（`sending`）を 1 回だけ取ってから送る。`sending` が 10 分続けば `unknown` にし、再送せず担当画面と contact-watch（`mail_unknown`）に出す。同じキーで内容が違う → 409 `conflict`。並行到着は UNIQUE 制約で 1 件に確定（`CONTACT-RECEIPT-01` の受付側の解） |
 | 台帳の障害 | 台帳に書けなくても、メールで受付を続ける（`ledger_error` をログ）。binding が無い環境は従来動作 |
 | 個人情報 | 本文・連絡先は台帳にだけ保存し、ログに書かない。解決後 90 日で本文・連絡先を消す（`scheduled` の `purgeExpired`。行と `purged` イベントは残す） |
-| 担当画面 | `/desk`。Cloudflare Access（Google Workspace SSO・多要素認証）＋ Worker 側の JWT 検証。一覧・割当・返信・完了・期限超過通知。次の PR |
+| 担当画面 | `/api/desk`（`src/desk.js`）。Cloudflare Access（Google Workspace SSO・多要素認証）＋ Worker 側で JWT（RS256・kid・iss・aud・exp）を検証。設定 `ACCESS_TEAM_DOMAIN`・`ACCESS_AUD`・`DESK_MEMBERS`（担当者のメール→企業 ID の配列）が無ければ 503。一覧・詳細・担当・返信・解決・メモ・効果欄（直近 30 日の受付件数・未解決・初回返信と解決の中央値）。変更は同一 origin・JSON・`X-Desk: 1` のときだけ、状態更新と記録を 1 トランザクションで行い、同時操作は 409 |
+| 利用企業（他社提供） | 表 `cases.tenant`。自社サイト（`ALLOWED_ORIGINS`）は `TENANT`（既定 `reyz`）。他社サイトは `TENANTS`（JSON: 企業 ID → `origins`・`mail_to`・`name`）に登録したサイトだけ受け付け、その企業の宛先へ控えを送り、CORS はそのサイトにだけ許す。他社サイトの受付では REYZ の名前で確認メールを送らない（受付番号はフォームに表示）。担当者は所属企業の受付だけ読める |
 | 控えの縮小 | 担当画面の稼働後、`contact@` への控えは受付番号・種別・担当画面へのリンクのみにする |
 
-導入の順序: (a) Worker の台帳対応（済、この版） → (b) D1 作成・移行・binding・cron（ロウ: D1 の作成権限が要る） → (c) フォームの `submission_key` と受付番号表示 → (d) 担当画面（ロウ: Access アプリケーションの作成）。
+導入の順序: (a) Worker の台帳対応（済） → (c) フォームの `submission_key` と受付番号表示（済） → (d) 担当画面・利用企業の分離（済、設定が無い間は閉じたまま） → (b) D1 作成・移行・binding・cron・Access アプリケーション（Cloudflare の鍵に D1 の権限が要る。本番配備は CEO 承認）。

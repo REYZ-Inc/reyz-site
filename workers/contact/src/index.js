@@ -41,12 +41,36 @@ export async function handle(request, env, deps) {
   const started = deps.now();
   const url = new URL(request.url);
   if (url.pathname !== PATH) return json({ ok: false, error: 'not_found' }, 404);
-  if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: baseHeaders({ Allow: 'POST, OPTIONS' }) });
-  if (request.method !== 'POST') return json({ ok: false, error: 'method' }, 405, { Allow: 'POST, OPTIONS' });
-
   const origins = allowedOrigins(env);
   const origin = request.headers.get('Origin') || '';
-  if (!origins.includes(origin)) return json({ ok: false, error: 'origin' }, 403);
+  // 利用企業の判定（他社サイトへの提供）: 自社の origin は TENANT、TENANTS に登録したサイトはその企業。どれでもなければ拒否
+  const tenant = resolveTenant(env, origin);
+  const cors = tenant && tenant.external ? { 'Access-Control-Allow-Origin': origin, Vary: 'Origin' } : {};
+  if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: baseHeaders({ Allow: 'POST, OPTIONS', ...(tenant && tenant.external ? { ...cors, 'Access-Control-Allow-Methods': 'POST', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Max-Age': '600' } : {}) }) });
+  if (request.method !== 'POST') return json({ ok: false, error: 'method' }, 405, { Allow: 'POST, OPTIONS' });
+  if (!tenant) return json({ ok: false, error: 'origin' }, 403);
+  return withHeaders(await accept(request, { ...env, MAIL_TO: tenant.mailTo, BRAND: tenant.name, TENANT: tenant.id, EXTERNAL: tenant.external ? '1' : '' }, deps, origins.concat(tenant.external ? [origin] : []), started), cors);
+}
+
+/* 利用企業の解決。TENANTS（JSON）: {"企業ID": {"origins": ["https://..."], "mail_to": "控えの宛先", "name": "表示名"}}。
+   自社（ALLOWED_ORIGINS）は env.TENANT（既定 reyz）・MAIL_TO・REYZ。未登録の origin は null（受け付けない）。 */
+export function resolveTenant(env, origin) {
+  if (!origin) return null;
+  if (allowedOrigins(env).includes(origin)) return { id: env.TENANT || 'reyz', mailTo: env.MAIL_TO, name: env.BRAND || 'REYZ', external: false };
+  let map = {}; try { map = JSON.parse(env.TENANTS || '{}'); } catch (err) { return null; }
+  for (const [id, t] of Object.entries(map)) {
+    if (!/^[a-z0-9-]{2,40}$/.test(id) || id === (env.TENANT || 'reyz') || !t || !Array.isArray(t.origins) || typeof t.mail_to !== 'string' || !EMAIL_RE.test(addressOf(t.mail_to))) continue;
+    if (t.origins.includes(origin)) return { id, mailTo: t.mail_to, name: typeof t.name === 'string' && t.name ? t.name.slice(0, 60) : id, external: true };
+  }
+  return null;
+}
+function withHeaders(res, extra) {
+  if (!Object.keys(extra).length) return res;
+  const h = new Headers(res.headers); for (const [k, v] of Object.entries(extra)) h.set(k, v);
+  return new Response(res.body, { status: res.status, headers: h });
+}
+
+async function accept(request, env, deps, origins, started) {
 
   const missing = REQUIRED_ENV.filter(k => !env[k]);
   if (missing.length) { log({ event: 'contact', ok: false, error: 'not_configured', missing }); return json({ ok: false, error: 'not_configured' }, 503); }
@@ -64,7 +88,7 @@ export async function handle(request, env, deps) {
   if (errors.length) return json({ ok: false, error: 'validation', fields: errors }, 400);
 
   const ip = request.headers.get('CF-Connecting-IP') || '';
-  const meta = { at: formatJst(deps.now()), country: request.headers.get('CF-IPCountry') || '', ray: request.headers.get('CF-Ray') || '', client: fields.client };
+  const meta = { origin: request.headers.get('Origin') || '', at: formatJst(deps.now()), country: request.headers.get('CF-IPCountry') || '', ray: request.headers.get('CF-Ray') || '', client: fields.client };
   // 同じ送信操作の再到着（通信断での再送など）は、レート制限より前に読むだけで判定し、同じ受付番号を返す（§12）
   const dup = await lookupDuplicate(env.LEDGER, fields);
   if (dup && dup.conflict) { log({ event: 'contact', ok: false, error: 'conflict', ray: meta.ray }); return json({ ok: false, error: 'conflict' }, 409); }
@@ -108,7 +132,7 @@ export async function handle(request, env, deps) {
   if (!copy.ok) { log({ event: 'contact', ok: false, error: 'send', stage: copy.stage || 'copy', status: copy.status, detail: copy.detail, receipt, ray: meta.ray }); return json({ ok: false, error: 'send', stage: copy.stage || 'copy', detail: shortCode(copy.detail) }, 502); }
   if (ledger.duplicate) { log({ event: 'contact', ok: true, duplicate: true, resent_copy: true, receipt, ray: meta.ray }); return json({ ok: true, verified, receipt, duplicate: true }); }
   let confirmation = { ok: false, id: '' };
-  if (verified) {   // 送信者への確認メールは、送信者が実在の人であることが確認できたときだけ（未確認の宛先へ自動返信しない）
+  if (verified && !env.EXTERNAL) {   // 他社サイトの受付では REYZ の名前で確認メールを送らない（受付番号はフォームに表示）。送信者への確認メールは、送信者が実在の人であることが確認できたときだけ（未確認の宛先へ自動返信しない）
     confirmation = await gmailSend(deps, env, buildMime(confirmationMessage(env, fields, meta)));
     if (!confirmation.ok) log({ event: 'contact', ok: true, confirmation: false, status: confirmation.status, detail: confirmation.detail, ray: meta.ray });
   }
@@ -231,7 +255,7 @@ async function gmailSend(deps, env, mime, retried = false) {
 
 function copyMessage(env, f, meta, verified, codes, honeypot, receipt) {
   const text = [
-    verified ? '[REYZ お問い合わせ]' : '[REYZ お問い合わせ]（未検証: ボット対策の照合なし。差出人アドレスは未確認のため、返信前に内容を確認してください）',
+    verified ? `[${env.BRAND || 'REYZ'} お問い合わせ]` : `[${env.BRAND || 'REYZ'} お問い合わせ]（未検証: ボット対策の照合なし。差出人アドレスは未確認のため、返信前に内容を確認してください）`,
     honeypot ? '（注: 隠しフィールドに値が入っていました。ブラウザの自動入力の可能性が高いですが、内容を確認してください）' : null,
     `受付: ${meta.at}`,
     receipt ? `受付番号: ${receipt}` : null,
@@ -243,11 +267,11 @@ function copyMessage(env, f, meta, verified, codes, honeypot, receipt) {
     f.message,
     '',
     '--',
-    `送信元: reyz.inc 問い合わせフォーム（国: ${meta.country || '-'} / Ray: ${meta.ray || '-'}）`,
+    `送信元: ${env.EXTERNAL ? (meta.origin || '-') : 'reyz.inc'} 問い合わせフォーム（国: ${meta.country || '-'} / Ray: ${meta.ray || '-'}）`,
     `ボット対策: ${verified ? '検証済み' : '未検証'}${verified ? '' : `（form: ${meta.client || '-'} / siteverify: ${(codes || []).join(',') || '-'}）`}`,
     'このメールに返信すると送信者へ届きます。'
   ].filter(l => l !== null).join('\n');
-  return { from: env.MAIL_FROM, to: env.MAIL_TO, replyTo: f.email, subject: `${verified ? '' : '[未検証] '}[REYZ お問い合わせ] ${f.type}｜${f.name}`, text };
+  return { from: env.MAIL_FROM, to: env.MAIL_TO, replyTo: f.email, subject: `${verified ? '' : '[未検証] '}[${env.BRAND || 'REYZ'} お問い合わせ] ${f.type}｜${f.name}`, text };
 }
 
 function confirmationMessage(env, f, meta) {
@@ -273,7 +297,7 @@ function confirmationMessage(env, f, meta) {
     'REYZ Inc.（株式会社レイズ）',
     'https://reyz.inc'
   ].filter(l => l !== null).join('\n');
-  return { from: env.MAIL_FROM, to: f.email, replyTo: addressOf(env.MAIL_TO), subject: '【REYZ】お問い合わせを受け付けました', text };
+  return { from: env.MAIL_FROM, to: f.email, replyTo: addressOf(env.MAIL_TO), subject: `【${env.BRAND || 'REYZ'}】お問い合わせを受け付けました`, text };
 }
 
 /* ---------- MIME（text/plain; UTF-8; base64） ---------- */
