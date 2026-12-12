@@ -99,3 +99,13 @@ test('Worker の入口: /api/desk は担当画面へ、/api/contact は従来の
   const c = await worker.fetch(new Request('https://reyz.inc/api/contact', { method: 'GET' }), {});
   assert.equal(c.status, 405);
 });
+
+test('効果欄: 直近30日の受付件数・未解決・初回返信と解決の中央値（所属企業だけ）', async () => {
+  resetCertCache(); const db = d1(); const { a, b } = await seed(db); const t = await jwt();
+  const at = (id, ms, kind) => db.raw.prepare("INSERT INTO case_events (case_id, at, actor, kind) VALUES (?, ?, 'x', ?)").run(id, ms, kind);
+  at(a, NOW + 30 * 60_000, 'replied'); at(a, NOW + 90 * 60_000, 'replied');
+  db.raw.prepare("UPDATE cases SET status='resolved', resolved_at=? WHERE id=?").run(NOW + 2 * 3600_000, a);
+  at(b, NOW + 60_000, 'replied');   // 他社の記録は数えない
+  const k = await (await handleDesk(await get('/metrics', t), env(db), deps)).json();
+  assert.deepEqual({ r: k.received, o: k.open, rep: k.replied, f: k.first_reply_median_ms, res: k.resolve_median_ms }, { r: 1, o: 0, rep: 1, f: 30 * 60_000, res: 2 * 3600_000 });
+});

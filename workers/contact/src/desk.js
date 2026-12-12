@@ -76,6 +76,7 @@ export async function handleDesk(request, env, deps) {
     const rows = await db.prepare(sql).bind(...tenants, ...(status ? [status] : [])).all();
     return json({ ok: true, me: who.email, cases: rows.results || [] });
   }
+  if (request.method === 'GET' && rest === '/metrics') return json({ ok: true, ...(await metrics(db, tenants, deps.now())) });
   const m = /^\/cases\/(R-\d{8}-[A-Z2-9]{8})$/.exec(rest);
   if (!m) return json({ ok: false, error: 'not_found' }, 404);
   const row = await db.prepare('SELECT * FROM cases WHERE id = ?').bind(m[1]).first();
@@ -112,6 +113,24 @@ export async function handleDesk(request, env, deps) {
   return json({ ok: true });
 }
 
+/* 効果（買い手が自分の数字で価値を確かめる欄、売れる構造 S5）。直近 30 日、所属企業の受付だけ。
+   受付件数 / 未解決 / 控えの結果不明 / 初回返信までの中央値（受付→最初の「返信した」記録）/ 解決までの中央値。 */
+export async function metrics(db, tenants, now, days = 30) {
+  const since = now - days * 86_400_000; const ph = tenants.map(() => '?').join(',');
+  const rows = (await db.prepare(`SELECT c.id, c.created_at, c.status, c.mail_copy, c.resolved_at,
+      (SELECT MIN(at) FROM case_events e WHERE e.case_id = c.id AND e.kind = 'replied') AS first_reply
+    FROM cases c WHERE c.tenant IN (${ph}) AND c.created_at >= ?`).bind(...tenants, since).all()).results || [];
+  const med = a => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y); const h = s.length >> 1; return s.length % 2 ? s[h] : Math.round((s[h - 1] + s[h]) / 2); };
+  return {
+    days, received: rows.length,
+    open: rows.filter(r => r.status !== 'resolved').length,
+    mail_unknown: rows.filter(r => r.mail_copy === 'unknown').length,
+    replied: rows.filter(r => r.first_reply).length,
+    first_reply_median_ms: med(rows.filter(r => r.first_reply).map(r => r.first_reply - r.created_at)),
+    resolve_median_ms: med(rows.filter(r => r.resolved_at).map(r => r.resolved_at - r.created_at))
+  };
+}
+
 function headers(extra = {}) {
   return { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY',
     'Content-Security-Policy': "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'", ...extra };
@@ -123,7 +142,7 @@ function log(o) { try { console.log(JSON.stringify(o)); } catch (err) { /* ignor
 /* 画面（依存なし）。文字は textContent だけで入れる（受付本文に HTML があっても実行しない）。 */
 const PAGE = `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>受付台帳</title>
 <style>body{margin:0;font:15px/1.6 Inter,"Noto Sans JP",system-ui,sans-serif;background:#FAFAFA;color:#0A0A0A}header{padding:14px 20px;background:#0A0A0A;color:#FAFAFA;display:flex;gap:12px;align-items:center}header b{font-weight:700}header b i{color:#F715AC;font-style:normal}main{display:grid;grid-template-columns:minmax(280px,380px) 1fr;min-height:calc(100vh - 54px)}nav{border-right:1px solid #0A0A0A22;overflow:auto}nav .f{display:flex;gap:6px;padding:10px}nav .f button{border:1px solid #0A0A0A;background:#FAFAFA;border-radius:16px;padding:2px 10px;cursor:pointer}nav .f button[aria-pressed=true]{background:#0A0A0A;color:#FAFAFA}ul{list-style:none;margin:0;padding:0}li button{all:unset;display:block;box-sizing:border-box;width:100%;padding:10px 14px;border-top:1px solid #0A0A0A14;cursor:pointer}li button:hover,li button[aria-current=true]{background:#F9C6D9}li small{display:block}section{padding:20px;overflow:auto}pre{white-space:pre-wrap;background:#fff;border:1px solid #0A0A0A22;padding:12px;border-radius:8px}.acts{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}.acts button{background:#0A0A0A;color:#FAFAFA;border:0;border-radius:6px;padding:6px 12px;cursor:pointer}.acts button.pk{background:#F715AC}textarea{width:100%;min-height:70px;box-sizing:border-box}.warn{color:#C10E89;font-weight:700}@media(max-width:760px){main{grid-template-columns:1fr}}</style></head>
-<body><header><b>REY<i>Z</i> 受付台帳</b><span id="me"></span></header><main><nav><div class="f" id="filters"></div><ul id="list"></ul></nav><section id="detail"><p>左の一覧から受付を選んでください。</p></section></main>
+<body><header><b>REY<i>Z</i> 受付台帳</b><span id="me"></span><span id="kpi" style="margin-left:auto"></span></header><main><nav><div class="f" id="filters"></div><ul id="list"></ul></nav><section id="detail"><p>左の一覧から受付を選んでください。</p></section></main>
 <script>
 const S={new:'新規',assigned:'対応中',replied:'返信済み',resolved:'解決'};let cur='',filter='';
 const el=(t,p={},...c)=>{const e=document.createElement(t);for(const[k,v]of Object.entries(p))k==='on'?e.addEventListener('click',v):e.setAttribute(k,v);for(const x of c)e.append(x);return e};
@@ -139,5 +158,7 @@ const note=el('textarea',{'aria-label':'メモ'});const acts=el('div',{class:'ac
 const go=a=>async()=>{const r=await api('/cases/'+c.id,{method:'POST',headers:{'Content-Type':'application/json','X-Desk':'1'},body:JSON.stringify({action:a,expect:c.status,note:note.value})});if(!r.ok)alert(r.error==='stale'?'ほかの人が先に更新しました。表示を更新します。':'操作できませんでした: '+r.error);show(c.id)};
 acts.append(el('button',{class:'pk',on:go('assign')},'自分が担当する'),el('button',{on:go('reply')},'返信した'),el('button',{on:go('resolve')},'解決'),el('button',{on:go('reopen')},'新規に戻す'),el('button',{on:go('note')},'メモを残す'));
 d.append(note,acts,el('h3',{},'記録'));const ol=el('ol');for(const e of j.events)ol.append(el('li',{},at(e.at)+'　'+e.actor+'　'+e.kind+(e.detail?'　'+e.detail:'')));d.append(ol)}
-filters();list();
+const dur=ms=>ms==null?'—':ms<3600000?Math.round(ms/60000)+'分':(ms/3600000).toFixed(1)+'時間';
+async function kpi(){const k=await api('/metrics');if(!k.ok)return;document.getElementById('kpi').textContent='直近'+k.days+'日　受付 '+k.received+'件　未解決 '+k.open+'件　初回返信 中央値 '+dur(k.first_reply_median_ms)+'　解決 中央値 '+dur(k.resolve_median_ms)+(k.mail_unknown?'　控え結果不明 '+k.mail_unknown+'件':'')}
+filters();list();kpi();
 </script></body></html>`;
