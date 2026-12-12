@@ -145,3 +145,39 @@ test('他社サイト: action 不一致・siteverify 停止・登録解除は受
   assert.equal((await handle(req('https://www.client-a.example', form('k_t02z_0000000000000005', { turnstile: 'tok-f' })), env(db, { TENANTS: T2 }), deps)).status, 200);
   verifyAction = 'contact';
 });
+
+// T02-10: 台帳確定の後に控えの送信が失敗した受付は、同じ送信キーの再到着で 1 回だけ送り直す（トークンは再検証しない）
+test('他社サイト: 控えの送信失敗のあと再到着すると、初回の検証結果を引き継いで 1 回だけ送る。別企業の送信キーは使えない', async () => {
+  resetTokenCache(); sent.length = 0; const db = d1(); verifyHost = 'www.client-a.example';
+  let gmailDown = true; let verifies = 0;
+  const d = { ...deps, fetch: async (url, init) => {
+    if (url.includes('siteverify')) { verifies++; if (verifies > 1) return Response.json({ success: false, 'error-codes': ['timeout-or-duplicate'] }); }
+    if (url.includes('gmail') && gmailDown) return new Response('down', { status: 503 });
+    return deps.fetch(url, init);
+  } };
+  const f = form('k_t10a_0000000000000001', { turnstile: 'tok-once' });
+  const r1 = await handle(req('https://www.client-a.example', f), env(db), d);
+  assert.equal(r1.status, 502);
+  assert.equal(db.raw.prepare('SELECT mail_copy FROM cases').get().mail_copy, 'failed');
+  gmailDown = false;
+  const r2 = await handle(req('https://www.client-a.example', f), env(db), d);
+  const j2 = await r2.json();
+  assert.equal(r2.status, 200, JSON.stringify(j2)); assert.equal(j2.duplicate, true); assert.equal(j2.verified, true);
+  assert.equal(verifies, 1);   // 再到着ではトークンを再検証しない
+  const r3 = await handle(req('https://www.client-a.example', f), env(db), d);
+  assert.equal(r3.status, 200); assert.equal(sent.length, 1);   // 3 回目は送らない
+  assert.equal(db.raw.prepare('SELECT count(*) n FROM cases').get().n, 1);
+  // 同じ送信キー・同じ内容を自社サイトから送っても、別企業の受付としては扱わない
+  const r4 = await handle(req('https://reyz.inc', f), env(db), d);
+  assert.equal(r4.status, 409); assert.equal(sent.length, 1);
+});
+
+test('再到着は初回の「未検証」も引き継ぐ（未検証の受付を再送で検証済みに変えない、確認メールも送らない）', async () => {
+  resetTokenCache(); sent.length = 0; const db = d1(); let gmailDown = true;
+  const d = { ...deps, fetch: async (url, init) => (url.includes('gmail') && gmailDown) ? new Response('down', { status: 503 }) : deps.fetch(url, init) };
+  const f = form('k_t10b_0000000000000001');
+  assert.equal((await handle(req('https://reyz.inc', f), env(db), d)).status, 502);
+  gmailDown = false;
+  const r = await handle(req('https://reyz.inc', f), env(db), d); const j = await r.json();
+  assert.equal(r.status, 200); assert.equal(j.verified, false); assert.equal(sent.length, 1);
+});

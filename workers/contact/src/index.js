@@ -125,7 +125,7 @@ async function accept(request, env, deps, origins, started) {
   const ip = request.headers.get('CF-Connecting-IP') || '';
   const meta = { origin: request.headers.get('Origin') || '', at: formatJst(deps.now()), country: request.headers.get('CF-IPCountry') || '', ray: request.headers.get('CF-Ray') || '', client: fields.client };
   // 同じ送信操作の再到着（通信断での再送など）は、レート制限より前に読むだけで判定し、同じ受付番号を返す（§12）
-  const dup = await lookupDuplicate(env.LEDGER, fields);
+  const dup = await lookupDuplicate(env.LEDGER, fields, env.TENANT || 'reyz');
   if (dup && dup.conflict) { log({ event: 'contact', ok: false, error: 'conflict', ray: meta.ray }); return json({ ok: false, error: 'conflict' }, 409); }
   if (dup && !dup.resend && !fields.dry_run) { log({ event: 'contact', ok: true, duplicate: true, receipt: dup.receipt, ray: meta.ray }); return json({ ok: true, receipt: dup.receipt, duplicate: true }); }
   const rl = await rateLimit(env, ip);
@@ -136,6 +136,9 @@ async function accept(request, env, deps, origins, started) {
   // siteverify が返す hostname（ウィジェットが解かれたサイト）は、既定では許可 origin のホスト名と一致を要求。CI（公式テストキーは example.com を返す）は TURNSTILE_HOSTNAMES で上書き
   const hosts = String(env.TURNSTILE_HOSTNAMES || '').split(',').map(x => x.trim()).filter(Boolean);
   if (env.SIGNED) { verified = true; codes = []; }   // 署名で企業のサーバーからの送信と確かめ済み（Turnstile は使わない）
+  // 確定済みの受付の再到着（控えが未送信・失敗、T02-10）: 同じ送信キー・同じ内容なら、初回の検証結果を引き継ぐ。
+  // Turnstile のトークンは 1 回しか使えないため、再検証すると正しい再送まで拒んでしまう。控えは claimMail で 1 回だけ
+  else if (dup && dup.resend) { verified = dup.verified; codes = verified ? [] : ['retry-unverified']; }
   else if (fields.turnstile) { const ts = await verifyTurnstile(deps, env.TURNSTILE_SECRET_KEY, fields.turnstile, ip, hosts.length ? hosts : origins.map(o => new URL(o).hostname), !!env.EXTERNAL, env.TURNSTILE_ACTION || ''); verified = ts.ok; codes = ts.ok ? [] : ts.codes; }
   // honeypot（隠しフィールド）に値がある: 人（Turnstile 検証済み）ならブラウザの自動入力とみなして受け付け（控えに注記）、ボット（未検証）は成功を装って捨てる
   const honeypot = !!fields.website;

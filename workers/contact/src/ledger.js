@@ -76,13 +76,14 @@ function same(prior, hash) {
 
 /* 読むだけの重複照会（レート制限より前に呼ぶ: 同じ送信操作の再到着が 429 にならないように）。
    戻り値: null（照会できない／該当なし） / { conflict: true } / { receipt, resend } */
-export async function lookupDuplicate(db, f) {
+export async function lookupDuplicate(db, f, tenant = 'reyz') {
   if (!db || !KEY_RE.test(f.submission_key || '')) return null;
   try {
-    const prior = await db.prepare('SELECT id, content_hash, mail_copy FROM cases WHERE submission_key = ?').bind(f.submission_key).first();
+    const prior = await db.prepare('SELECT id, tenant, content_hash, mail_copy, verified FROM cases WHERE submission_key = ?').bind(f.submission_key).first();
     if (!prior) return null;
+    if (prior.tenant !== tenant) return { conflict: true };   // 別の企業の受付の送信キーは使えない
     const r = same(prior, await contentHash(f));
-    return r.conflict ? { conflict: true } : { receipt: r.receipt, resend: r.resend };
+    return r.conflict ? { conflict: true } : { receipt: r.receipt, resend: r.resend, verified: prior.verified === 1 };
   } catch (err) { return null; }
 }
 
