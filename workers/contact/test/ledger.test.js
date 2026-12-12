@@ -138,3 +138,86 @@ test('解決から保持期間を過ぎた案件だけ本文・連絡先を消�
 test('受付番号は JST 日付と 8 文字', () => {
   assert.equal(newReceipt(Date.UTC(2026, 10, 30, 16, 0), n => new Uint8Array(n)), 'R-20261201-AAAAAAAA');
 });
+
+/* ---------- 段階1a の是正（v5 11章 BLOCKING: pending の扱い）と 1c の重複照会の順番 ---------- */
+import { claimMail, flagStale, lookupDuplicate, STALE_MS } from '../src/ledger.js';
+
+test('保存直後に止まった受付（pending）は、再到着で控えを 1 回だけ送る', async () => {
+  resetTokenCache(); const db = d1(); const now = Date.UTC(2026, 11, 1, 1, 0, 0);
+  const r = await recordCase(db, form(), { now, verified: true, honeypot: false });   // Worker がここで止まった状態
+  assert.equal(db.raw.prepare('SELECT mail_copy FROM cases').get().mail_copy, 'pending');
+  const dp = deps();
+  const j = await (await handle(post(form()), env({ LEDGER: db }), dp)).json();
+  assert.equal(j.receipt, r.receipt); assert.equal(j.duplicate, true); assert.equal(dp.gmail(), 1);   // 控えだけ（確認メールは再送しない）
+  const dp2 = deps();
+  await handle(post(form()), env({ LEDGER: db }), dp2);
+  assert.equal(dp2.gmail(), 0);   // 3 回目は送らない
+});
+
+test('送信中（sending）・結果不明（unknown）の受付は再到着でも送らない（二重送信なし）', async () => {
+  for (const state of ['sending', 'unknown']) {
+    resetTokenCache(); const db = d1(); const now = Date.UTC(2026, 11, 1, 1, 0, 0);
+    const r = await recordCase(db, form(), { now, verified: true, honeypot: false });
+    db.raw.prepare('UPDATE cases SET mail_copy=?, mail_at=? WHERE id=?').run(state, now, r.receipt);
+    const dp = deps();
+    const j = await (await handle(post(form()), env({ LEDGER: db }), dp)).json();
+    assert.equal(j.ok, true); assert.equal(j.receipt, r.receipt); assert.equal(dp.gmail(), 0, state);
+  }
+});
+
+test('送信権は並行した到着のうち 1 つだけが取れる', async () => {
+  const db = d1(); const now = Date.now();
+  const r = await recordCase(db, form(), { now, verified: true, honeypot: false });
+  const got = await Promise.all([1, 2, 3, 4].map(() => claimMail(db, r.receipt, now)));
+  assert.equal(got.filter(Boolean).length, 1);
+  assert.equal(db.raw.prepare('SELECT mail_copy FROM cases').get().mail_copy, 'sending');
+});
+
+test('送信中のまま 10 分を過ぎた受付は unknown にし、記録を 1 回だけ残す（送り直さない）', async () => {
+  const db = d1(); const now = Date.UTC(2026, 11, 1, 1, 0, 0);
+  const a = await recordCase(db, form({ submission_key: 'k_stale_0000000000000' }), { now, verified: true, honeypot: false });
+  const b = await recordCase(db, form({ submission_key: 'k_fresh_0000000000000' }), { now, verified: true, honeypot: false });
+  await claimMail(db, a.receipt, now - STALE_MS - 1); await claimMail(db, b.receipt, now - 1000);
+  const r1 = await flagStale(db, now); const r2 = await flagStale(db, now + 1);
+  assert.deepEqual(r1, { stale: 1, unknown: 1 }); assert.deepEqual(r2, { stale: 0, unknown: 1 });
+  const st = id => db.raw.prepare('SELECT mail_copy FROM cases WHERE id=?').get(id).mail_copy;
+  assert.equal(st(a.receipt), 'unknown'); assert.equal(st(b.receipt), 'sending');
+  assert.equal(db.raw.prepare("SELECT count(*) n FROM case_events WHERE detail='unknown:stale'").get().n, 1);
+});
+
+test('結果が遅れて届いても、unknown にした後は上書きしない（記録は sending の時だけ）', async () => {
+  resetTokenCache(); const db = d1(); const now = Date.UTC(2026, 11, 1, 1, 0, 0);
+  const r = await recordCase(db, form(), { now, verified: true, honeypot: false });
+  db.raw.prepare("UPDATE cases SET mail_copy='unknown' WHERE id=?").run(r.receipt);
+  const { recordMail } = await import('../src/ledger.js');
+  await recordMail(db, r.receipt, now, { ok: true, id: 'late' });
+  assert.equal(db.raw.prepare('SELECT mail_copy FROM cases').get().mail_copy, 'unknown');
+});
+
+test('同じ送信操作の再到着は、レート制限に掛かっていても 429 にせず同じ受付番号を返す', async () => {
+  resetTokenCache(); const db = d1();
+  const a = await (await handle(post(form()), env({ LEDGER: db }), deps())).json();
+  const limited = env({ LEDGER: db, CONTACT_RL: { limit: async () => ({ success: false }) } });
+  const res = await handle(post(form()), limited, deps());
+  assert.equal(res.status, 200); assert.equal((await res.json()).receipt, a.receipt);
+  const other = await handle(post(form({ submission_key: 'k_other_0000000000000' })), limited, deps());
+  assert.equal(other.status, 429);   // 新しい送信は従来どおり制限する
+});
+
+test('重複照会は台帳が無い・キーが無い・照会失敗のとき null（従来の処理へ）', async () => {
+  assert.equal(await lookupDuplicate(undefined, form()), null);
+  assert.equal(await lookupDuplicate(d1(), form({ submission_key: '' })), null);
+  const broken = { prepare: () => { throw new Error('down'); } };
+  assert.equal(await lookupDuplicate(broken, form()), null);
+});
+
+test('cron: 結果不明が残っていれば contact イベントのエラーとして記録する（contact-watch が通知）', async () => {
+  const worker = (await import('../src/index.js')).default;
+  const db = d1(); const now = Date.now();
+  const r = await recordCase(db, form(), { now, verified: true, honeypot: false });
+  await claimMail(db, r.receipt, now - STALE_MS - 5000);
+  const logs = []; const orig = console.log; console.log = (...a) => logs.push(a.join(' '));
+  const waits = []; try { await worker.scheduled({}, { LEDGER: db }, { waitUntil: p => waits.push(p) }); await Promise.all(waits); } finally { console.log = orig; }
+  const ev = logs.map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+  assert.ok(ev.some(e => e.event === 'contact' && e.ok === false && e.error === 'mail_unknown' && e.unknown === 1), JSON.stringify(ev));
+});

@@ -872,6 +872,7 @@ form = '''<form class="panel reveal" id="contactForm" novalidate>
             <div class="step" id="stepDone" hidden>
               <div class="head"><p class="eyebrow">Sent</p><h3 id="doneTitle" tabindex="-1">送信しました。</h3></div>
               <p class="lead">担当者より直接ご返信します。</p>
+              <p class="lead" id="doneReceipt" hidden>受付番号 <strong data-receipt></strong></p>
               <p class="lead" id="doneNote" hidden>確認メールの自動送信は行われませんでしたが、内容は届いています。</p>
             </div>
           </form>'''

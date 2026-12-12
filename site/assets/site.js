@@ -742,6 +742,7 @@
     form.addEventListener('focusin', () => { tsLoad(); }, { once: true });   // 入力開始時に先読み（確認ページで待たせない）
 
     let sending = false, confirmed = null;
+    const submissionKey = () => { try { const b = crypto.getRandomValues(new Uint8Array(18)); return 'k_' + btoa(String.fromCharCode(...b)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); } catch (err) { return ''; } };
     const lockSending = on => { sending = on; sendBtn.disabled = on || !stepDone.hidden; $('backBtn').disabled = on; $('confirmBtn').disabled = on; stepConfirm.setAttribute('aria-busy', String(on)); };
     const show = (step) => {
       if (sending && step !== stepConfirm && step !== stepDone) return;
@@ -756,7 +757,7 @@
       e.preventDefault(); if (sending || stepForm.hidden) return;
       status.textContent = ''; validateEmail(); validateMessage();
       if (!form.reportValidity()) { status.textContent = '未入力または形式の誤りがある項目があります。'; return; }
-      const f = fields(); confirmed = Object.freeze({ ...f }); list.textContent = '';
+      const f = fields(); confirmed = Object.freeze({ ...f, key: submissionKey() }); list.textContent = '';   // 確認ごとに送信操作のキーを 1 つ（再試行は同じキー＝同じ受付番号、内容を直したら新しいキー）
       for (const k of ['name', 'person', 'email', 'type', 'msg']) { if (!f[k]) continue; const row = document.createElement('div'); const dt = document.createElement('dt'); dt.textContent = LABELS[k]; const dd = document.createElement('dd'); dd.textContent = f[k]; row.append(dt, dd); list.append(row); }
       sendStatus.textContent = ''; copyLabel.hidden = true; if (mailBtn) mailBtn.hidden = true; sendBtn.disabled = false;
       try { history.pushState({ step: 'confirm' }, '', '#confirm'); } catch (err) {}
@@ -777,7 +778,7 @@
     };
     const post = async (f, token, state) => {
       const website = $('cWebsite');
-      const payload = { name: f.name, person: f.person, email: f.email, type: f.type, message: f.msg, website: website ? website.value : '', turnstile: token, client: { turnstile: state }, _subject: 'REYZ お問い合わせ', _replyto: f.email };
+      const payload = { name: f.name, person: f.person, email: f.email, type: f.type, message: f.msg, submission_key: f.key || '', website: website ? website.value : '', turnstile: token, client: { turnstile: state }, _subject: 'REYZ お問い合わせ', _replyto: f.email };
       const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 20000);
       try {
         const res = await fetch(CONFIG.formEndpoint, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' }, body: JSON.stringify(payload), signal: controller.signal });
@@ -810,6 +811,7 @@
       if (r.status === 200 && r.j.ok) {
         try { history.replaceState({ step: 'done' }, '', '#sent'); } catch (err) {}
         if (doneNote) doneNote.hidden = !(r.j.verified === false || r.j.confirmation === false);   // 未検証受付、または確認メールが送れなかった場合の注記
+        const doneReceipt = $('doneReceipt'); if (doneReceipt) { const ok = typeof r.j.receipt === 'string' && /^R-\d{8}-[A-Z2-9]{8}$/.test(r.j.receipt); doneReceipt.hidden = !ok; const n = doneReceipt.querySelector('[data-receipt]'); if (n) n.textContent = ok ? r.j.receipt : ''; }   // 受付番号（台帳が動いているときだけ）
         form.reset(); show(stepDone); return;
       }
       try { console.warn('contact form: ' + (r.j.error || ('HTTP ' + r.status)) + ' ' + (r.j.stage || '') + ' ' + (r.j.detail || (r.j.codes || []).join(','))); } catch (e2) {}   // 原因調査用（本文・個人情報は含まない）

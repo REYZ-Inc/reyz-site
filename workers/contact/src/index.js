@@ -10,7 +10,7 @@
    依存ライブラリなし（fetch のみ）。秘密は Worker の secret（GMAIL_OAUTH_CLIENT_ID / GMAIL_OAUTH_CLIENT_SECRET / GMAIL_OAUTH_REFRESH_TOKEN / TURNSTILE_SECRET_KEY）。
    secret の正本は GitHub Secrets（.github/workflows/contact-worker.yml が配備のたびに宣言的に同期する）。 */
 
-import { recordCase, recordMail, purgeExpired, KEY_RE } from './ledger.js';
+import { recordCase, recordMail, purgeExpired, flagStale, lookupDuplicate, claimMail, KEY_RE } from './ledger.js';
 
 const PATH = '/api/contact';
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -27,6 +27,8 @@ export default {
   // 保持期間を過ぎた解決済み案件の本文・連絡先を削除（cron は台帳の binding と同時に設定。§12）
   async scheduled(event, env, ctx) {
     ctx.waitUntil(purgeExpired(env.LEDGER, Date.now()).then(r => log({ event: 'ledger_purge', ...r })).catch(err => log({ event: 'ledger_purge', ok: false, detail: String(err).slice(0, 200) })));
+    // 控えの結果が分からない受付（sending のまま滞留 / unknown）を数える。1 件でもあれば contact イベントのエラーとして記録し、contact-watch が noc@ へ通知する
+    ctx.waitUntil(flagStale(env.LEDGER, Date.now()).then(r => log(r.unknown ? { event: 'contact', ok: false, error: 'mail_unknown', ...r } : { event: 'ledger_stale', ...r })).catch(err => log({ event: 'ledger_stale', ok: false, detail: String(err).slice(0, 200) })));
   }
 };
 
@@ -60,6 +62,10 @@ export async function handle(request, env, deps) {
 
   const ip = request.headers.get('CF-Connecting-IP') || '';
   const meta = { at: formatJst(deps.now()), country: request.headers.get('CF-IPCountry') || '', ray: request.headers.get('CF-Ray') || '', client: fields.client };
+  // 同じ送信操作の再到着（通信断での再送など）は、レート制限より前に読むだけで判定し、同じ受付番号を返す（§12）
+  const dup = await lookupDuplicate(env.LEDGER, fields);
+  if (dup && dup.conflict) { log({ event: 'contact', ok: false, error: 'conflict', ray: meta.ray }); return json({ ok: false, error: 'conflict' }, 409); }
+  if (dup && !dup.resend && !fields.dry_run) { log({ event: 'contact', ok: true, duplicate: true, receipt: dup.receipt, ray: meta.ray }); return json({ ok: true, receipt: dup.receipt, duplicate: true }); }
   const rl = await rateLimit(env, ip);
   if (!rl.ok) { log({ event: 'contact', ok: false, error: 'rate_limited', ray: meta.ray }); return json({ ok: false, error: 'rate_limited' }, 429, { 'Retry-After': '60' }); }
 
@@ -92,6 +98,8 @@ export async function handle(request, env, deps) {
   const receipt = ledger.stored ? ledger.receipt : undefined;
   if (ledger.duplicate && !ledger.resend) { log({ event: 'contact', ok: true, duplicate: true, receipt, ray: meta.ray }); return json({ ok: true, verified, receipt, duplicate: true }); }
 
+  // 控えを送る権利を 1 回だけ取る。取れなければ、別の到着が送信中か結果不明（二重送信を避けて送らない）
+  if (receipt && !(await claimMail(env.LEDGER, receipt, deps.now()))) { log({ event: 'contact', ok: true, duplicate: ledger.duplicate, copy_skipped: true, receipt, ray: meta.ray }); return json({ ok: true, verified, receipt, duplicate: ledger.duplicate || undefined }); }
   const copy = await gmailSend(deps, env, buildMime(copyMessage(env, fields, meta, verified, codes, honeypot, receipt)));
   if (receipt) await recordMail(env.LEDGER, receipt, deps.now(), copy);
   if (!copy.ok) { log({ event: 'contact', ok: false, error: 'send', stage: copy.stage || 'copy', status: copy.status, detail: copy.detail, receipt, ray: meta.ray }); return json({ ok: false, error: 'send', stage: copy.stage || 'copy', detail: shortCode(copy.detail) }, 502); }

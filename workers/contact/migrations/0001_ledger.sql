@@ -13,7 +13,8 @@ CREATE TABLE IF NOT EXISTS cases (
   honeypot       INTEGER NOT NULL DEFAULT 0,
   status         TEXT NOT NULL DEFAULT 'new',    -- new / assigned / replied / resolved
   assignee       TEXT NOT NULL DEFAULT '',
-  mail_copy      TEXT NOT NULL DEFAULT 'pending',-- pending / accepted:<gmail id> / failed / unknown
+  mail_copy      TEXT NOT NULL DEFAULT 'pending',-- pending（未着手）/ sending（送信権取得済み）/ accepted:<gmail id> / failed / unknown（結果不明。再送しない）
+  mail_at        INTEGER,                        -- mail_copy を最後に変えた時刻（sending の滞留判定）
   resolved_at    INTEGER,
   purged_at      INTEGER                         -- 本文・連絡先を削除した時刻（行は監査のため残す）
 );
