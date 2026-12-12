@@ -29,3 +29,9 @@ CREATE TABLE IF NOT EXISTS case_events (
   detail   TEXT NOT NULL DEFAULT ''              -- 本文・連絡先は書かない
 );
 CREATE INDEX IF NOT EXISTS case_events_case ON case_events(case_id, at);
+CREATE TABLE IF NOT EXISTS nonces (
+  tenant TEXT NOT NULL,                          -- サーバー間受付（RFC 9421 署名）の企業
+  nonce  TEXT NOT NULL,                          -- 署名パラメータの nonce。同じ nonce の 2 回目は拒む
+  at     INTEGER NOT NULL,                       -- 消費した時刻（1 日より古いものは scheduled で削除。署名の有効期間は最大 300 秒）
+  PRIMARY KEY (tenant, nonce)
+);

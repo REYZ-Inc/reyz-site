@@ -11,6 +11,7 @@
    secret の正本は GitHub Secrets（.github/workflows/contact-worker.yml が配備のたびに宣言的に同期する）。 */
 
 import { handleDesk, DESK_PATH } from './desk.js';
+import { isSigned, verifySigned } from './signed.js';
 import { recordCase, recordMail, purgeExpired, flagStale, lookupDuplicate, claimMail, KEY_RE, tokenDigest } from './ledger.js';
 
 const PATH = '/api/contact';
@@ -41,6 +42,18 @@ export async function handle(request, env, deps) {
   const started = deps.now();
   const url = new URL(request.url);
   if (url.pathname !== PATH) return json({ ok: false, error: 'not_found' }, 404);
+  // サーバー間受付（RFC 9421 署名、2者合意版 5章 方式B）: 企業は署名の鍵で決まり、Origin・Turnstile は使わない
+  if (isSigned(request)) {
+    if (request.method !== 'POST') return json({ ok: false, error: 'method' }, 405, { Allow: 'POST' });
+    if (Number(request.headers.get('Content-Length') || 0) > LIMITS.body) return json({ ok: false, error: 'too_large' }, 413);
+    const bodyText = await request.clone().text();
+    if (bodyText.length > LIMITS.body) return json({ ok: false, error: 'too_large' }, 413);
+    const v = await verifySigned(request, bodyText, env, env.LEDGER, deps.now());
+    if (!v.ok) { log({ event: 'contact', ok: false, error: 'signature', codes: [v.code], ray: request.headers.get('CF-Ray') || '' }); return json({ ok: false, error: 'signature', codes: [v.code] }, v.code === 'no-ledger' || v.code === 'ledger' ? 503 : 401); }
+    const t = tenantById(env, v.tenantId);
+    if (!t) return json({ ok: false, error: 'origin' }, 403);
+    return await accept(request, { ...env, MAIL_TO: t.mailTo, BRAND: t.name, TENANT: t.id, EXTERNAL: '1', SIGNED: '1' }, deps, [], started);
+  }
   const origins = allowedOrigins(env);
   const origin = request.headers.get('Origin') || '';
   // 利用企業の判定（他社サイトへの提供）: 自社の origin は TENANT、TENANTS に登録したサイトはその企業。どれでもなければ拒否
@@ -80,6 +93,12 @@ export function resolveTenant(env, origin) {
   }
   return null;
 }
+function tenantById(env, id) {
+  let map = {}; try { map = JSON.parse(env.TENANTS || '{}'); } catch (err) { return null; }
+  const t = map[id];
+  if (!t || t.disabled === true || typeof t.mail_to !== 'string' || !EMAIL_RE.test(addressOf(t.mail_to))) return null;
+  return { id, mailTo: t.mail_to, name: typeof t.name === 'string' && t.name ? t.name.slice(0, 60) : id };
+}
 function withHeaders(res, extra) {
   if (!Object.keys(extra).length) return res;
   const h = new Headers(res.headers); for (const [k, v] of Object.entries(extra)) h.set(k, v);
@@ -116,7 +135,8 @@ async function accept(request, env, deps, origins, started) {
   let verified = false, codes = ['missing-input-response'];
   // siteverify が返す hostname（ウィジェットが解かれたサイト）は、既定では許可 origin のホスト名と一致を要求。CI（公式テストキーは example.com を返す）は TURNSTILE_HOSTNAMES で上書き
   const hosts = String(env.TURNSTILE_HOSTNAMES || '').split(',').map(x => x.trim()).filter(Boolean);
-  if (fields.turnstile) { const ts = await verifyTurnstile(deps, env.TURNSTILE_SECRET_KEY, fields.turnstile, ip, hosts.length ? hosts : origins.map(o => new URL(o).hostname), !!env.EXTERNAL, env.TURNSTILE_ACTION || ''); verified = ts.ok; codes = ts.ok ? [] : ts.codes; }
+  if (env.SIGNED) { verified = true; codes = []; }   // 署名で企業のサーバーからの送信と確かめ済み（Turnstile は使わない）
+  else if (fields.turnstile) { const ts = await verifyTurnstile(deps, env.TURNSTILE_SECRET_KEY, fields.turnstile, ip, hosts.length ? hosts : origins.map(o => new URL(o).hostname), !!env.EXTERNAL, env.TURNSTILE_ACTION || ''); verified = ts.ok; codes = ts.ok ? [] : ts.codes; }
   // honeypot（隠しフィールド）に値がある: 人（Turnstile 検証済み）ならブラウザの自動入力とみなして受け付け（控えに注記）、ボット（未検証）は成功を装って捨てる
   const honeypot = !!fields.website;
   if (honeypot && !verified) { log({ event: 'contact', ok: true, honeypot: true, dropped: true, codes, client: meta.client, ray: meta.ray }); return json({ ok: true }); }

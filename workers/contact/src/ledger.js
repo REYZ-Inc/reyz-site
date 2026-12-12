@@ -111,6 +111,7 @@ export async function recordMail(db, id, now, result) {
 // 保持期間を過ぎた解決済み案件の本文・連絡先を消す（scheduled）。行と監査イベントは残す
 export async function purgeExpired(db, now) {
   if (!db) return { purged: 0 };
+  await db.prepare('DELETE FROM nonces WHERE at < ?').bind(now - DAY).run().catch(() => null);   // 署名の nonce（有効期間 300 秒）の記録は 1 日で消す
   const cutoff = now - RETENTION_DAYS * DAY;
   const rows = await db.prepare("SELECT id FROM cases WHERE status = 'resolved' AND resolved_at IS NOT NULL AND resolved_at < ? AND purged_at IS NULL LIMIT 500").bind(cutoff).all();
   const ids = (rows.results || []).map(r => r.id);
