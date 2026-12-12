@@ -13,15 +13,15 @@ function d1() {
 }
 const TENANTS = JSON.stringify({ 'client-a': { origins: ['https://www.client-a.example'], mail_to: '受付 <info@client-a.example>', name: 'クライアントA' }, 'BAD ID': { origins: ['https://bad.example'], mail_to: 'x@bad.example' }, reyz: { origins: ['https://spoof.example'], mail_to: 'x@spoof.example' } });
 const env = (db, extra = {}) => ({ LEDGER: db, TENANTS, CONTACT_RL: { limit: async () => ({ success: true }) }, UNVERIFIED_POLICY: 'accept-flagged', GMAIL_OAUTH_CLIENT_ID: 'c', GMAIL_OAUTH_CLIENT_SECRET: 's', GMAIL_OAUTH_REFRESH_TOKEN: 'rt-tenant', TURNSTILE_SECRET_KEY: 't', ALLOWED_ORIGINS: 'https://reyz.inc', MAIL_TO: 'contact@reyz.inc', MAIL_FROM: 'REYZ Inc. <no-reply@reyz.inc>', ...extra });
-const sent = []; let verifyHost = 'www.client-a.example';
-const deps = { now: () => Date.UTC(2026, 11, 13), fetch: async (url, init) => { if (url.includes('siteverify')) return Response.json({ success: true, hostname: verifyHost }); if (url.includes('oauth2')) return Response.json({ access_token: 'a', expires_in: 3600 }); if (url.includes('gmail')) { sent.push(Buffer.from(JSON.parse(init.body).raw, 'base64url').toString()); return Response.json({ id: 'g' + sent.length }); } return new Response('x', { status: 500 }); } };
+const sent = []; let verifyHost = 'www.client-a.example'; let verifyAction = 'contact'; let verifyDown = false;
+const deps = { now: () => Date.UTC(2026, 11, 13), fetch: async (url, init) => { if (url.includes('siteverify')) { if (verifyDown) throw new Error('timeout'); return Response.json({ success: true, hostname: verifyHost, action: verifyAction }); } if (url.includes('oauth2')) return Response.json({ access_token: 'a', expires_in: 3600 }); if (url.includes('gmail')) { sent.push(Buffer.from(JSON.parse(init.body).raw, 'base64url').toString()); return Response.json({ id: 'g' + sent.length }); } return new Response('x', { status: 500 }); } };
 const req = (origin, body, method = 'POST') => new Request('https://reyz.inc/api/contact', { method, headers: { 'Content-Type': 'application/json', Origin: origin, 'CF-Connecting-IP': '203.0.113.5' }, body: method === 'POST' ? JSON.stringify(body) : undefined });
 const form = (k, extra = {}) => ({ name: '鈴木', person: '', email: 'suzuki@example.jp', type: '見積', message: '動画の見積をお願いします', turnstile: '', website: '', submission_key: k, ...extra });
 
 test('登録した企業だけ解決する（ID の形式違い・自社 ID の乗っ取り・未登録は null）', () => {
   const e = env(null);
   assert.equal(resolveTenant(e, 'https://reyz.inc').id, 'reyz');
-  assert.deepEqual(resolveTenant(e, 'https://www.client-a.example'), { id: 'client-a', mailTo: '受付 <info@client-a.example>', name: 'クライアントA', external: true, origins: ['https://www.client-a.example'], secretEnv: '' });
+  assert.deepEqual(resolveTenant(e, 'https://www.client-a.example'), { id: 'client-a', mailTo: '受付 <info@client-a.example>', name: 'クライアントA', external: true, origins: ['https://www.client-a.example'], secretEnv: '', action: 'contact' });
   assert.equal(resolveTenant(e, 'https://bad.example'), null);
   assert.equal(resolveTenant(e, 'https://spoof.example'), null);
   assert.equal(resolveTenant(e, 'https://evil.example'), null);
@@ -119,4 +119,29 @@ test('他社サイトは台帳の確定に失敗したら受け付けない（50
   assert.equal(r.status, 503); assert.equal((await r.json()).error, 'ledger'); assert.equal(sent.length, 0);
   const own = await handle(req('https://reyz.inc', form('k_t02y_0000000000000001')), env(broken), deps);
   assert.equal(own.status, 200); assert.equal(sent.length, 1);
+});
+
+// 合意版5章 T02-06・09・11 と action 照合
+test('他社サイト: action 不一致・siteverify 停止・登録解除は受け付けない。同じ送信キーで本文が違えば 409', async () => {
+  resetTokenCache(); sent.length = 0; const db = d1(); verifyHost = 'www.client-a.example';
+  verifyAction = 'newsletter';   // 同じサイトの別用途ウィジェットのトークン
+  const a = await handle(req('https://www.client-a.example', form('k_t02z_0000000000000001', { turnstile: 'tok-a' })), env(db), deps);
+  assert.equal(a.status, 403); assert.deepEqual((await a.json()).codes, ['action-mismatch']);
+  verifyAction = 'contact'; verifyDown = true;   // T02-09
+  const b = await handle(req('https://www.client-a.example', form('k_t02z_0000000000000002', { turnstile: 'tok-b' })), env(db), deps);
+  assert.equal(b.status, 403); assert.deepEqual((await b.json()).codes, ['siteverify-unreachable']);
+  verifyDown = false;
+  const T = JSON.stringify({ 'client-a': { origins: ['https://www.client-a.example'], mail_to: 'info@client-a.example', disabled: true } });   // T02-11
+  const c = await handle(req('https://www.client-a.example', form('k_t02z_0000000000000003', { turnstile: 'tok-c' })), env(db, { TENANTS: T }), deps);
+  assert.equal(c.status, 403);
+  assert.equal(db.raw.prepare('SELECT count(*) n FROM cases').get().n, 0); assert.equal(sent.length, 0);
+  const ok = await handle(req('https://www.client-a.example', form('k_t02z_0000000000000004', { turnstile: 'tok-d' })), env(db), deps);   // T02-06
+  assert.equal(ok.status, 200);
+  const dup = await handle(req('https://www.client-a.example', form('k_t02z_0000000000000004', { turnstile: 'tok-e', message: '別の本文' })), env(db), deps);
+  assert.equal(dup.status, 409);
+  assert.equal(db.raw.prepare('SELECT count(*) n FROM cases').get().n, 1); assert.equal(sent.length, 1);
+  const T2 = JSON.stringify({ 'client-a': { origins: ['https://www.client-a.example'], mail_to: 'info@client-a.example', action: 'quote' } });
+  verifyAction = 'quote';
+  assert.equal((await handle(req('https://www.client-a.example', form('k_t02z_0000000000000005', { turnstile: 'tok-f' })), env(db, { TENANTS: T2 }), deps)).status, 200);
+  verifyAction = 'contact';
 });
