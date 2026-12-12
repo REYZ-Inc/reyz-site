@@ -4,6 +4,7 @@ CREATE TABLE IF NOT EXISTS cases (
   tenant         TEXT NOT NULL DEFAULT 'reyz',   -- 利用企業（同じ型を他社サイトへ提供するときの分離単位。担当画面は所属企業の行だけ見せる）
   submission_key TEXT UNIQUE,                    -- フォームの送信操作ごとのキー（同じ操作の再到着を同じ受付にする）
   content_hash   TEXT NOT NULL,                  -- 確認済み内容の SHA-256（同じキーで内容が違えば競合）
+  token_hash     TEXT UNIQUE,                    -- 検証済み Turnstile トークンの SHA-256。同じトークンでの 2 件目の受付を台帳で原子的に拒む（Turnstile の再利用検知は即時でないため）
   created_at     INTEGER NOT NULL,               -- epoch ms
   type           TEXT NOT NULL,
   name           TEXT NOT NULL,

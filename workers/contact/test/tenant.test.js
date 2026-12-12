@@ -88,3 +88,35 @@ test('他社サイト: 企業ごとの秘密鍵（secret_env）を使う。指�
   assert.equal(resolveTenant(env(null, { TENANTS: T }), 'http://plain.example'), null);   // https 以外は登録しても使わない
   verifyHost = 'www.client-a.example';
 });
+
+// F04: Turnstile の再利用検知は即時でない（公式: eventually consistent）。同じ検証済みトークンの 2 件目は台帳で原子的に拒む
+test('同じトークンでの別の受付は、並行でも 1 件しか確定しない（自社・他社とも）', async () => {
+  for (const origin of ['https://reyz.inc', 'https://www.client-a.example']) {
+    resetTokenCache(); sent.length = 0; const db = d1();
+    verifyHost = origin === 'https://reyz.inc' ? 'reyz.inc' : 'www.client-a.example';
+    const e = env(db, origin === 'https://reyz.inc' ? { TURNSTILE_HOSTNAMES: 'reyz.inc' } : {});
+    const rs = await Promise.all([1, 2, 3].map(i => handle(req(origin, form('k_t02r_00000000000000' + i + '0', { turnstile: 'same-token', message: '本文' + i })), e, deps)));
+    const st = rs.map(r => r.status).sort();
+    assert.deepEqual(st, [200, 403, 403], origin);
+    assert.equal(db.raw.prepare('SELECT count(*) n FROM cases').get().n, 1);
+    const bodies = await Promise.all(rs.filter(r => r.status === 403).map(r => r.json()));
+    for (const b of bodies) assert.deepEqual(b.codes, ['token-reused']);
+  }
+  verifyHost = 'www.client-a.example';
+});
+
+test('他社サイトは台帳がなければ受け付けない（503）', async () => {
+  resetTokenCache(); sent.length = 0;
+  const r = await handle(req('https://www.client-a.example', form('k_t02n_0000000000000001', { turnstile: 'tok' })), env(null), deps);
+  assert.equal(r.status, 503); assert.equal(sent.length, 0);
+});
+
+test('他社サイトは台帳の確定に失敗したら受け付けない（503、メールも送らない）。自社は従来どおり受け付ける', async () => {
+  resetTokenCache(); sent.length = 0; const db = d1();
+  const broken = { ...db, batch: async () => { throw new Error('D1_ERROR: storage unavailable'); } };
+  verifyHost = 'www.client-a.example';
+  const r = await handle(req('https://www.client-a.example', form('k_t02x_0000000000000001', { turnstile: 'tok' })), env(broken), deps);
+  assert.equal(r.status, 503); assert.equal((await r.json()).error, 'ledger'); assert.equal(sent.length, 0);
+  const own = await handle(req('https://reyz.inc', form('k_t02y_0000000000000001')), env(broken), deps);
+  assert.equal(own.status, 200); assert.equal(sent.length, 1);
+});

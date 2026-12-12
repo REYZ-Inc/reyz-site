@@ -11,7 +11,7 @@
    secret の正本は GitHub Secrets（.github/workflows/contact-worker.yml が配備のたびに宣言的に同期する）。 */
 
 import { handleDesk, DESK_PATH } from './desk.js';
-import { recordCase, recordMail, purgeExpired, flagStale, lookupDuplicate, claimMail, KEY_RE } from './ledger.js';
+import { recordCase, recordMail, purgeExpired, flagStale, lookupDuplicate, claimMail, KEY_RE, tokenDigest } from './ledger.js';
 
 const PATH = '/api/contact';
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -53,6 +53,7 @@ export async function handle(request, env, deps) {
   // siteverify が返すホスト名（ウィジェットが実際に解かれたサイト）がその企業の登録サイトと一致した時だけ受け付ける。
   // CI 用の TURNSTILE_HOSTNAMES の上書きと未検証受付（accept-flagged）は自社にだけ効く。企業ごとの秘密鍵は secret_env で指定できる。
   if (tenant.external) {
+    if (!env.LEDGER) { log({ event: 'contact', ok: false, error: 'not_configured', tenant: tenant.id, missing: ['LEDGER'] }); return withHeaders(json({ ok: false, error: 'not_configured' }, 503), cors); }
     const secret = tenant.secretEnv ? env[tenant.secretEnv] : env.TURNSTILE_SECRET_KEY;
     if (!secret) { log({ event: 'contact', ok: false, error: 'not_configured', tenant: tenant.id, missing: [tenant.secretEnv || 'TURNSTILE_SECRET_KEY'] }); return withHeaders(json({ ok: false, error: 'not_configured' }, 503), cors); }
     const tenv = { ...env, MAIL_TO: tenant.mailTo, BRAND: tenant.name, TENANT: tenant.id, EXTERNAL: '1', TURNSTILE_SECRET_KEY: secret, TURNSTILE_HOSTNAMES: '', UNVERIFIED_POLICY: 'reject' };
@@ -132,8 +133,12 @@ async function accept(request, env, deps, origins, started) {
   if (fields.dry_run === 'token') return json({ ok: true, dry_run: true, verified, codes, client: meta.client, rate_limit: rl.skipped ? 'skipped' : 'ok', google_token: true });
 
   // 受付台帳（binding LEDGER があるとき）: 受付を確定してから送る。同じ送信操作の再到着は同じ受付番号を返し、メールを再送しない（§12）
-  const ledger = await recordCase(env.LEDGER, fields, { now: deps.now(), verified, honeypot, rand: deps.rand, tenant: env.TENANT || 'reyz' });
+  const tokenHash = verified ? await tokenDigest(fields.turnstile) : null;
+  const ledger = await recordCase(env.LEDGER, fields, { now: deps.now(), verified, honeypot, rand: deps.rand, tenant: env.TENANT || 'reyz', tokenHash });
   if (ledger.conflict) { log({ event: 'contact', ok: false, error: 'conflict', ray: meta.ray }); return json({ ok: false, error: 'conflict' }, 409); }
+  if (ledger.replay) { log({ event: 'contact', ok: false, error: 'turnstile', codes: ['token-reused'], ray: meta.ray }); return json({ ok: false, error: 'turnstile', codes: ['token-reused'] }, 403); }
+  // 他社サイトの受付は台帳の確定が前提（トークン再利用の拒否・企業の分離を台帳で担保する）。確定できなければ受け付けない
+  if (env.EXTERNAL && !ledger.stored) { log({ event: 'contact', ok: false, error: 'ledger', tenant: env.TENANT, detail: ledger.error, ray: meta.ray }); return json({ ok: false, error: 'ledger' }, 503); }
   if (ledger.error) log({ event: 'contact', warn: 'ledger_error', detail: ledger.error, ray: meta.ray });
   const receipt = ledger.stored ? ledger.receipt : undefined;
   if (ledger.duplicate && !ledger.resend) { log({ event: 'contact', ok: true, duplicate: true, receipt, ray: meta.ray }); return json({ ok: true, verified, receipt, duplicate: true }); }
