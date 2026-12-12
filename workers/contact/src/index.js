@@ -49,10 +49,19 @@ export async function handle(request, env, deps) {
   if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: baseHeaders({ Allow: 'POST, OPTIONS', ...(tenant && tenant.external ? { ...cors, 'Access-Control-Allow-Methods': 'POST', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Max-Age': '600' } : {}) }) });
   if (request.method !== 'POST') return json({ ok: false, error: 'method' }, 405, { Allow: 'POST, OPTIONS' });
   if (!tenant) return json({ ok: false, error: 'origin' }, 403);
-  return withHeaders(await accept(request, { ...env, MAIL_TO: tenant.mailTo, BRAND: tenant.name, TENANT: tenant.id, EXTERNAL: tenant.external ? '1' : '' }, deps, origins.concat(tenant.external ? [origin] : []), started), cors);
+  // 他社サイト: Origin はブラウザ外から偽れるため、それだけで企業を決めない（T02）。Turnstile の検証を必須にし、
+  // siteverify が返すホスト名（ウィジェットが実際に解かれたサイト）がその企業の登録サイトと一致した時だけ受け付ける。
+  // CI 用の TURNSTILE_HOSTNAMES の上書きと未検証受付（accept-flagged）は自社にだけ効く。企業ごとの秘密鍵は secret_env で指定できる。
+  if (tenant.external) {
+    const secret = tenant.secretEnv ? env[tenant.secretEnv] : env.TURNSTILE_SECRET_KEY;
+    if (!secret) { log({ event: 'contact', ok: false, error: 'not_configured', tenant: tenant.id, missing: [tenant.secretEnv || 'TURNSTILE_SECRET_KEY'] }); return withHeaders(json({ ok: false, error: 'not_configured' }, 503), cors); }
+    const tenv = { ...env, MAIL_TO: tenant.mailTo, BRAND: tenant.name, TENANT: tenant.id, EXTERNAL: '1', TURNSTILE_SECRET_KEY: secret, TURNSTILE_HOSTNAMES: '', UNVERIFIED_POLICY: 'reject' };
+    return withHeaders(await accept(request, tenv, deps, tenant.origins, started), cors);
+  }
+  return await accept(request, { ...env, MAIL_TO: tenant.mailTo, BRAND: tenant.name, TENANT: tenant.id, EXTERNAL: '' }, deps, origins, started);
 }
 
-/* 利用企業の解決。TENANTS（JSON）: {"企業ID": {"origins": ["https://..."], "mail_to": "控えの宛先", "name": "表示名"}}。
+/* 利用企業の解決。TENANTS（JSON）: {"企業ID": {"origins": ["https://..."], "mail_to": "控えの宛先", "name": "表示名", "secret_env": "TURNSTILE_SECRET_企業（任意）"}}。
    自社（ALLOWED_ORIGINS）は env.TENANT（既定 reyz）・MAIL_TO・REYZ。未登録の origin は null（受け付けない）。 */
 export function resolveTenant(env, origin) {
   if (!origin) return null;
@@ -60,7 +69,11 @@ export function resolveTenant(env, origin) {
   let map = {}; try { map = JSON.parse(env.TENANTS || '{}'); } catch (err) { return null; }
   for (const [id, t] of Object.entries(map)) {
     if (!/^[a-z0-9-]{2,40}$/.test(id) || id === (env.TENANT || 'reyz') || !t || !Array.isArray(t.origins) || typeof t.mail_to !== 'string' || !EMAIL_RE.test(addressOf(t.mail_to))) continue;
-    if (t.origins.includes(origin)) return { id, mailTo: t.mail_to, name: typeof t.name === 'string' && t.name ? t.name.slice(0, 60) : id, external: true };
+    if (!t.origins.includes(origin)) continue;
+    const origins = t.origins.filter(o => typeof o === 'string' && /^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(o));
+    if (!origins.includes(origin)) continue;   // https の正しい形の origin だけ（Turnstile のホスト名照合に使う）
+    const secretEnv = typeof t.secret_env === 'string' && /^TURNSTILE_SECRET_[A-Z0-9_]{1,40}$/.test(t.secret_env) ? t.secret_env : '';
+    return { id, mailTo: t.mail_to, name: typeof t.name === 'string' && t.name ? t.name.slice(0, 60) : id, external: true, origins, secretEnv };
   }
   return null;
 }
@@ -100,7 +113,7 @@ async function accept(request, env, deps, origins, started) {
   let verified = false, codes = ['missing-input-response'];
   // siteverify が返す hostname（ウィジェットが解かれたサイト）は、既定では許可 origin のホスト名と一致を要求。CI（公式テストキーは example.com を返す）は TURNSTILE_HOSTNAMES で上書き
   const hosts = String(env.TURNSTILE_HOSTNAMES || '').split(',').map(x => x.trim()).filter(Boolean);
-  if (fields.turnstile) { const ts = await verifyTurnstile(deps, env.TURNSTILE_SECRET_KEY, fields.turnstile, ip, hosts.length ? hosts : origins.map(o => new URL(o).hostname)); verified = ts.ok; codes = ts.ok ? [] : ts.codes; }
+  if (fields.turnstile) { const ts = await verifyTurnstile(deps, env.TURNSTILE_SECRET_KEY, fields.turnstile, ip, hosts.length ? hosts : origins.map(o => new URL(o).hostname), !!env.EXTERNAL); verified = ts.ok; codes = ts.ok ? [] : ts.codes; }
   // honeypot（隠しフィールド）に値がある: 人（Turnstile 検証済み）ならブラウザの自動入力とみなして受け付け（控えに注記）、ボット（未検証）は成功を装って捨てる
   const honeypot = !!fields.website;
   if (honeypot && !verified) { log({ event: 'contact', ok: true, honeypot: true, dropped: true, codes, client: meta.client, ray: meta.ray }); return json({ ok: true }); }
@@ -194,7 +207,7 @@ function allowedOrigins(env) {
 
 /* ---------- Turnstile ---------- */
 
-async function verifyTurnstile(deps, secret, token, ip, hosts) {
+async function verifyTurnstile(deps, secret, token, ip, hosts, strict = false) {
   if (!token) return { ok: false, codes: ['missing-input-response'] };
   const body = new URLSearchParams({ secret, response: token });
   if (ip) body.set('remoteip', ip);
@@ -204,6 +217,7 @@ async function verifyTurnstile(deps, secret, token, ip, hosts) {
     j = await res.json();
   } catch (err) { return { ok: false, codes: ['siteverify-unreachable'] }; }
   if (!j || j.success !== true) return { ok: false, codes: (j && j['error-codes']) || ['bad-response'] };
+  if (strict && (!j.hostname || !hosts.length)) return { ok: false, codes: ['hostname-missing'] };   // 他社サイトはホスト名の照合を省けない
   if (j.hostname && hosts.length && !hosts.includes(j.hostname)) return { ok: false, codes: ['hostname-mismatch'] };
   return { ok: true };
 }

@@ -21,7 +21,7 @@ const form = (k, extra = {}) => ({ name: '鈴木', person: '', email: 'suzuki@ex
 test('登録した企業だけ解決する（ID の形式違い・自社 ID の乗っ取り・未登録は null）', () => {
   const e = env(null);
   assert.equal(resolveTenant(e, 'https://reyz.inc').id, 'reyz');
-  assert.deepEqual(resolveTenant(e, 'https://www.client-a.example'), { id: 'client-a', mailTo: '受付 <info@client-a.example>', name: 'クライアントA', external: true });
+  assert.deepEqual(resolveTenant(e, 'https://www.client-a.example'), { id: 'client-a', mailTo: '受付 <info@client-a.example>', name: 'クライアントA', external: true, origins: ['https://www.client-a.example'], secretEnv: '' });
   assert.equal(resolveTenant(e, 'https://bad.example'), null);
   assert.equal(resolveTenant(e, 'https://spoof.example'), null);
   assert.equal(resolveTenant(e, 'https://evil.example'), null);
@@ -57,4 +57,34 @@ test('未登録サイトは 403（台帳にも残さず、メールも送らな�
   assert.equal(pre.status, 204); assert.equal(pre.headers.get('Access-Control-Allow-Origin'), 'https://www.client-a.example');
   const bad = await handle(req('https://evil.example', null, 'OPTIONS'), env(db), deps);
   assert.equal(bad.headers.get('Access-Control-Allow-Origin'), null);
+});
+
+// T02: Origin はブラウザ外から偽れる。他社サイトの受付は Turnstile の検証（そのサイトで解かれたこと）を必須にする
+test('他社サイト: Turnstile なし・自社サイトで解いたトークン・ホスト名なしは拒否し、台帳にもメールにも出さない', async () => {
+  resetTokenCache(); sent.length = 0; const db = d1();
+  const r1 = await handle(req('https://www.client-a.example', form('k_t02a_0000000000000001')), env(db), deps);
+  assert.equal(r1.status, 403); assert.equal((await r1.json()).error, 'turnstile');
+  verifyHost = 'reyz.inc';   // 自社サイトで解いたトークンを、偽の Origin で他社の受付に流す
+  const r2 = await handle(req('https://www.client-a.example', form('k_t02b_0000000000000001', { turnstile: 'tok' })), env(db), deps);
+  assert.equal(r2.status, 403); assert.deepEqual((await r2.json()).codes, ['hostname-mismatch']);
+  // CI 用のホスト名上書き（TURNSTILE_HOSTNAMES）は他社サイトには効かない
+  const r2b = await handle(req('https://www.client-a.example', form('k_t02f_0000000000000001', { turnstile: 'tok' })), env(db, { TURNSTILE_HOSTNAMES: 'reyz.inc' }), deps);
+  assert.equal(r2b.status, 403); assert.deepEqual((await r2b.json()).codes, ['hostname-mismatch']);
+  verifyHost = undefined;    // siteverify がホスト名を返さない
+  const r3 = await handle(req('https://www.client-a.example', form('k_t02c_0000000000000001', { turnstile: 'tok' })), env(db, { TURNSTILE_HOSTNAMES: 'www.client-a.example' }), deps);
+  assert.equal(r3.status, 403); assert.deepEqual((await r3.json()).codes, ['hostname-missing']);
+  assert.equal(db.raw.prepare('SELECT count(*) n FROM cases').get().n, 0); assert.equal(sent.length, 0);
+  verifyHost = 'www.client-a.example';
+});
+
+test('他社サイト: 企業ごとの秘密鍵（secret_env）を使う。指定した鍵が無ければ 503 で受け付けない', async () => {
+  resetTokenCache(); sent.length = 0; const db = d1(); const used = [];
+  const T = JSON.stringify({ 'client-b': { origins: ['https://b.example', 'http://plain.example'], mail_to: 'b@b.example', secret_env: 'TURNSTILE_SECRET_CLIENT_B' } });
+  const d = { ...deps, fetch: async (url, init) => { if (url.includes('siteverify')) used.push(new URLSearchParams(init.body).get('secret')); return deps.fetch(url, init); } };
+  verifyHost = 'b.example';
+  assert.equal((await handle(req('https://b.example', form('k_t02d_0000000000000001', { turnstile: 'tok' })), env(db, { TENANTS: T }), d)).status, 503);
+  const ok = await handle(req('https://b.example', form('k_t02e_0000000000000001', { turnstile: 'tok' })), env(db, { TENANTS: T, TURNSTILE_SECRET_CLIENT_B: 'sb' }), d);
+  assert.equal(ok.status, 200); assert.deepEqual(used, ['sb']);
+  assert.equal(resolveTenant(env(null, { TENANTS: T }), 'http://plain.example'), null);   // https 以外は登録しても使わない
+  verifyHost = 'www.client-a.example';
 });
