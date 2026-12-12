@@ -29,7 +29,7 @@ export function newReceipt(ms, rand = n => crypto.getRandomValues(new Uint8Array
    { stored: true, receipt, duplicate: true }    同じ送信操作の再到着（メールは送らない）
    { stored: false, conflict: true }             同じキーで内容が違う
    { stored: false, error }                      台帳に書けなかった（呼び出し側はメールで受付を続ける） */
-export async function recordCase(db, f, { now, verified, honeypot, rand }) {
+export async function recordCase(db, f, { now, verified, honeypot, rand, tenant = 'reyz' }) {
   if (!db) return { stored: false, skipped: true };
   const key = KEY_RE.test(f.submission_key || '') ? f.submission_key : null;
   const hash = await contentHash(f);
@@ -40,8 +40,8 @@ export async function recordCase(db, f, { now, verified, honeypot, rand }) {
     }
     const id = newReceipt(now, rand);
     await db.batch([
-      db.prepare('INSERT INTO cases (id, submission_key, content_hash, created_at, type, name, person, email, message, verified, honeypot) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .bind(id, key, hash, now, f.type, f.name, f.person, f.email, f.message, verified ? 1 : 0, honeypot ? 1 : 0),
+      db.prepare('INSERT INTO cases (id, tenant, submission_key, content_hash, created_at, type, name, person, email, message, verified, honeypot) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .bind(id, tenant, key, hash, now, f.type, f.name, f.person, f.email, f.message, verified ? 1 : 0, honeypot ? 1 : 0),
       db.prepare("INSERT INTO case_events (case_id, at, actor, kind, detail) VALUES (?, ?, 'system', 'received', ?)")
         .bind(id, now, verified ? 'verified' : 'unverified')
     ]);

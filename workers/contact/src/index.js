@@ -10,6 +10,7 @@
    依存ライブラリなし（fetch のみ）。秘密は Worker の secret（GMAIL_OAUTH_CLIENT_ID / GMAIL_OAUTH_CLIENT_SECRET / GMAIL_OAUTH_REFRESH_TOKEN / TURNSTILE_SECRET_KEY）。
    secret の正本は GitHub Secrets（.github/workflows/contact-worker.yml が配備のたびに宣言的に同期する）。 */
 
+import { handleDesk, DESK_PATH } from './desk.js';
 import { recordCase, recordMail, purgeExpired, flagStale, lookupDuplicate, claimMail, KEY_RE } from './ledger.js';
 
 const PATH = '/api/contact';
@@ -22,7 +23,9 @@ const REQUIRED_ENV = ['TURNSTILE_SECRET_KEY', 'MAIL_TO', 'MAIL_FROM', 'GMAIL_OAU
 
 export default {
   async fetch(request, env) {
-    return handle(request, env, { fetch: (...a) => fetch(...a), now: () => Date.now() });
+    const deps = { fetch: (...a) => fetch(...a), now: () => Date.now() };
+    if (new URL(request.url).pathname.startsWith(DESK_PATH)) return handleDesk(request, env, deps);   // 担当画面（§12、ADR-0017 段階1d）
+    return handle(request, env, deps);
   },
   // 保持期間を過ぎた解決済み案件の本文・連絡先を削除（cron は台帳の binding と同時に設定。§12）
   async scheduled(event, env, ctx) {
@@ -92,7 +95,7 @@ export async function handle(request, env, deps) {
   if (fields.dry_run === 'token') return json({ ok: true, dry_run: true, verified, codes, client: meta.client, rate_limit: rl.skipped ? 'skipped' : 'ok', google_token: true });
 
   // 受付台帳（binding LEDGER があるとき）: 受付を確定してから送る。同じ送信操作の再到着は同じ受付番号を返し、メールを再送しない（§12）
-  const ledger = await recordCase(env.LEDGER, fields, { now: deps.now(), verified, honeypot, rand: deps.rand });
+  const ledger = await recordCase(env.LEDGER, fields, { now: deps.now(), verified, honeypot, rand: deps.rand, tenant: env.TENANT || 'reyz' });
   if (ledger.conflict) { log({ event: 'contact', ok: false, error: 'conflict', ray: meta.ray }); return json({ ok: false, error: 'conflict' }, 409); }
   if (ledger.error) log({ event: 'contact', warn: 'ledger_error', detail: ledger.error, ray: meta.ray });
   const receipt = ledger.stored ? ledger.receipt : undefined;
