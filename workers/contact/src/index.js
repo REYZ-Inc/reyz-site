@@ -12,6 +12,7 @@
 
 import { handleDesk, DESK_PATH } from './desk.js';
 import { isSigned, verifySigned } from './signed.js';
+import { tenantMap, withTenants } from './tenants.js';
 import { recordCase, recordMail, purgeExpired, flagStale, lookupDuplicate, claimMail, KEY_RE, tokenDigest } from './ledger.js';
 
 const PATH = '/api/contact';
@@ -42,6 +43,7 @@ export async function handle(request, env, deps) {
   const started = deps.now();
   const url = new URL(request.url);
   if (url.pathname !== PATH) return json({ ok: false, error: 'not_found' }, 404);
+  env = await withTenants(env, deps.now());   // 利用企業の登録（D1 の表が正本、環境変数 TENANTS は移行期間の読み先）
   // サーバー間受付（RFC 9421 署名、2者合意版 5章 方式B）: 企業は署名の鍵で決まり、Origin・Turnstile は使わない
   if (isSigned(request)) {
     if (request.method !== 'POST') return json({ ok: false, error: 'method' }, 405, { Allow: 'POST' });
@@ -80,7 +82,7 @@ export async function handle(request, env, deps) {
 export function resolveTenant(env, origin) {
   if (!origin) return null;
   if (allowedOrigins(env).includes(origin)) return { id: env.TENANT || 'reyz', mailTo: env.MAIL_TO, name: env.BRAND || 'REYZ', external: false };
-  let map = {}; try { map = JSON.parse(env.TENANTS || '{}'); } catch (err) { return null; }
+  const map = tenantMap(env);
   for (const [id, t] of Object.entries(map)) {
     if (!/^[a-z0-9-]{2,40}$/.test(id) || id === (env.TENANT || 'reyz') || !t || !Array.isArray(t.origins) || typeof t.mail_to !== 'string' || !EMAIL_RE.test(addressOf(t.mail_to))) continue;
     if (!t.origins.includes(origin)) continue;
@@ -94,7 +96,7 @@ export function resolveTenant(env, origin) {
   return null;
 }
 function tenantById(env, id) {
-  let map = {}; try { map = JSON.parse(env.TENANTS || '{}'); } catch (err) { return null; }
+  const map = tenantMap(env);
   const t = map[id];
   if (!t || t.disabled === true || typeof t.mail_to !== 'string' || !EMAIL_RE.test(addressOf(t.mail_to))) return null;
   return { id, mailTo: t.mail_to, name: typeof t.name === 'string' && t.name ? t.name.slice(0, 60) : id };

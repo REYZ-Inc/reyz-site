@@ -6,6 +6,8 @@
    - 鍵: keyid が登録済みで revoked でないこと。企業は鍵から決まる（Origin は見ない）
    戻り値: { ok: true, tenantId, keyid } / { ok: false, code } */
 
+import { tenantMap } from './tenants.js';
+
 export const SIG_TAG = 'reyz-contact';
 const COMPONENTS = '"@method" "@target-uri" "content-digest"';
 const WINDOW_S = 300, SKEW_S = 30;
@@ -46,7 +48,7 @@ export function signatureBase(method, targetUri, digest, sigParamsRaw) {
 
 /* 登録済み公開鍵の一覧: TENANTS[企業ID].server_keys = [{ kid, x (Ed25519 公開鍵の base64url), revoked? }] */
 export function findKey(env, keyid) {
-  let map = {}; try { map = JSON.parse(env.TENANTS || '{}'); } catch (err) { return null; }
+  const map = tenantMap(env);
   for (const [id, t] of Object.entries(map)) {
     if (!/^[a-z0-9-]{2,40}$/.test(id) || id === (env.TENANT || 'reyz') || !t || t.disabled === true || !Array.isArray(t.server_keys)) continue;
     for (const k of t.server_keys) if (k && k.kid === keyid && typeof k.x === 'string') return { tenantId: id, key: k };
