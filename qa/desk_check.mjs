@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { handleDesk } from '../workers/contact/src/desk.js';
 import { recordCase } from '../workers/contact/src/ledger.js';
 const require = createRequire(import.meta.url); const { chromium } = require('playwright');
-const raw = new DatabaseSync(':memory:'); raw.exec(fs.readFileSync(new URL('../workers/contact/migrations/0001_ledger.sql', import.meta.url), 'utf8'));
+const raw = new DatabaseSync(':memory:'); for (const f of fs.readdirSync(new URL('../workers/contact/migrations/', import.meta.url)).filter(f => f.endsWith('.sql')).sort()) raw.exec(fs.readFileSync(new URL('../workers/contact/migrations/' + f, import.meta.url), 'utf8'));
 const stmt = (sql, args = []) => ({ sql, args, bind: (...a) => stmt(sql, a), first: async () => raw.prepare(sql).get(...args) ?? null, all: async () => ({ results: raw.prepare(sql).all(...args) }), run: async () => raw.prepare(sql).run(...args) });
 const LEDGER = { prepare: s => stmt(s), batch: async l => { raw.exec('BEGIN'); try { const o = l.map(s => raw.prepare(s.sql).run(...s.args)); raw.exec('COMMIT'); return o; } catch (e) { raw.exec('ROLLBACK'); throw e; } } };
 const TEAM = 'https://reyz.cloudflareaccess.com', AUD = 'aud-qa';
