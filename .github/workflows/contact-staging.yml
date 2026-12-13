@@ -1,0 +1,96 @@
+# 一時の試験 workflow（2回目: 本番設定 fea482e の上で再試験＋自社フォームの成功経路。CEO 2026-12-13 承認「作成と試験を進める」、コーディネーター照合依頼）。試験が終わったら外す。
+# 本番の reyz-contact・reyz.inc のルート・秘密は変えない。作るもの: D1 reyz-contact-ledger（本番用、表だけ）と reyz-contact-ledger-staging（試験用）、
+# 試験用 Worker reyz-contact-staging（workers.dev、Google への通信は偽の応答＝メールは送らない）。試験後に試験用 Worker と試験用 D1 は消す。
+name: contact-staging
+on:
+  push:
+    branches: [claude/project-thread-cbqz0x]
+    paths: ['.github/workflows/contact-staging.yml']
+permissions:
+  contents: read
+concurrency: { group: contact-staging, cancel-in-progress: false }
+env:
+  WRANGLER_VERSION: "4.142.0"
+  WRANGLER_SEND_METRICS: "false"
+jobs:
+  staging:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: cloudflare
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_WORKERS_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with: { node-version: 22 }
+      - name: 公式の試験用秘密鍵で siteverify が返すホスト名と action を確かめる（公開値のみ）
+        id: probe
+        run: |
+          j=$(curl -sS -X POST https://challenges.cloudflare.com/turnstile/v0/siteverify -d secret=1x0000000000000000000000000000000AA -d response=XXXX.DUMMY.TOKEN.XXXX)
+          echo "$j" | jq -c '{success, hostname, action}'
+          echo "host=$(echo "$j" | jq -r '.hostname // ""')" >> "$GITHUB_OUTPUT"
+          echo "action=$(echo "$j" | jq -r '.action // ""')" >> "$GITHUB_OUTPUT"
+      - name: 試験の鍵と TENANTS を作る（秘密鍵は runner の一時ディレクトリだけ）
+        run: node qa/contact_staging_check.mjs gen "$RUNNER_TEMP/stg" "${{ steps.probe.outputs.host }}" "${{ steps.probe.outputs.action }}"
+      - name: 鍵の確認（D1 の一覧が読めるか＝この鍵に D1 権限があるか）
+        run: npx --yes wrangler@${WRANGLER_VERSION} d1 list --json > /tmp/d1.json && jq -r '.[].name' /tmp/d1.json
+      - name: D1 を2つ用意（無ければ作る）
+        id: d1
+        run: |
+          for n in reyz-contact-ledger reyz-contact-ledger-staging; do
+            if ! jq -e --arg n "$n" '.[] | select(.name == $n)' /tmp/d1.json > /dev/null; then npx --yes wrangler@${WRANGLER_VERSION} d1 create "$n" --location apac; fi
+          done
+          npx --yes wrangler@${WRANGLER_VERSION} d1 list --json > /tmp/d1.json
+          echo "prod=$(jq -r '.[] | select(.name=="reyz-contact-ledger") | .uuid' /tmp/d1.json)" >> "$GITHUB_OUTPUT"
+          echo "stg=$(jq -r '.[] | select(.name=="reyz-contact-ledger-staging") | .uuid' /tmp/d1.json)" >> "$GITHUB_OUTPUT"
+          jq -c '.[] | select(.name|startswith("reyz-contact-ledger")) | {name, created_at}' /tmp/d1.json
+      - name: 表を作る（migrations/0001_ledger.sql、CREATE ... IF NOT EXISTS）
+        run: |
+          mkdir -p /tmp/cfg
+          printf '{"name":"d1-migrate-only","main":"x.js","compatibility_date":"2026-09-01","d1_databases":[{"binding":"P","database_name":"reyz-contact-ledger","database_id":"%s"},{"binding":"S","database_name":"reyz-contact-ledger-staging","database_id":"%s"}]}' "${{ steps.d1.outputs.prod }}" "${{ steps.d1.outputs.stg }}" > /tmp/cfg/wrangler.json
+          for n in reyz-contact-ledger reyz-contact-ledger-staging; do
+            npx --yes wrangler@${WRANGLER_VERSION} d1 execute "$n" --remote --config /tmp/cfg/wrangler.json --file workers/contact/migrations/0001_ledger.sql -y
+            npx --yes wrangler@${WRANGLER_VERSION} d1 execute "$n" --remote --config /tmp/cfg/wrangler.json --json --command "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name" | jq -c '[.[0].results[].name]'
+          done
+      - name: 試験用 Worker を workers.dev へ配備（ルートなし）
+        id: deploy
+        working-directory: workers/contact
+        run: |
+          python3 ci/make_staging_config.py --db-id "${{ steps.d1.outputs.stg }}" --tenants "$RUNNER_TEMP/stg/tenants.json" --out /tmp/cfg/staging.jsonc
+          npx --yes wrangler@${WRANGLER_VERSION} deploy --config /tmp/cfg/staging.jsonc 2>&1 | tee /tmp/deploy.log | grep -v -i 'token'
+          url=$(grep -oE 'https://reyz-contact-staging\.[a-z0-9-]+\.workers\.dev' /tmp/deploy.log | head -1)
+          test -n "$url" || { echo "::error::workers.dev の URL が出ない（サブドメイン未設定の可能性）"; exit 1; }
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          for i in $(seq 1 18); do code=$(curl -sS -o /dev/null -w '%{http_code}' "$url/api/contact" || echo 000); echo "try $i -> $code"; [ "$code" = "405" ] && break; sleep 5; done
+      - name: 試験（署名受付 S1〜S7・ブラウザ受付 B1〜B4/5）
+        id: test
+        run: node qa/contact_staging_check.mjs run "$RUNNER_TEMP/stg" "${{ steps.deploy.outputs.url }}"
+      - name: 台帳の中身で確かめる（同時20件は受付1件・控えの記録1件、nonce は1回）
+        if: always() && steps.deploy.outcome == 'success'
+        run: |
+          key=$(jq -r .concKey "$RUNNER_TEMP/stg/result.json")
+          q() { npx --yes wrangler@${WRANGLER_VERSION} d1 execute reyz-contact-ledger-staging --remote --config /tmp/cfg/wrangler.json --json --command "$1" | jq -c '.[0].results'; }
+          echo "cases(同時キー): $(q "SELECT count(*) n, min(mail_copy) mc, tenant FROM cases WHERE submission_key='$key'")"
+          echo "mail_copy events(同時キー): $(q "SELECT count(*) n FROM case_events e JOIN cases c ON c.id=e.case_id WHERE c.submission_key='$key' AND e.kind='mail_copy'")"
+          echo "全受付: $(q "SELECT tenant, verified, count(*) n FROM cases GROUP BY tenant, verified")"
+          echo "nonces: $(q "SELECT tenant, count(*) n FROM nonces GROUP BY tenant")"
+          echo "token_hash 付き: $(q "SELECT count(*) n FROM cases WHERE token_hash IS NOT NULL")"
+          okey=$(jq -r .ownKey "$RUNNER_TEMP/stg/result.json")
+          echo "cases(自社フォームのキー): $(q "SELECT count(*) n, tenant, verified, min(mail_copy) mc, (token_hash IS NOT NULL) th FROM cases WHERE submission_key='$okey'")"
+      - name: 結果を残す
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: contact-staging-result, path: "${{ runner.temp }}/stg/result.json", retention-days: 7, if-no-files-found: ignore }
+      - name: 生成した試験用設定（D1 は試験用 id、ルートなし、cron なし）を表示
+        if: always()
+        run: sed 1d /tmp/cfg/staging.jsonc | jq '{name, main, workers_dev, routes, triggers, d1_databases}' || true
+      - name: 片付け（試験用 Worker と試験用 D1 を消す。本番用 D1 は残す。秘密鍵を消す。Worker は API で消す＝wrangler delete は KV 一覧の権限が要りエラーになるため）
+        if: always()
+        run: |
+          curl -sS -X DELETE -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/reyz-contact-staging?force=true" | jq -c '{success, errors}'
+          npx --yes wrangler@${WRANGLER_VERSION} d1 delete reyz-contact-ledger-staging -y || true
+          rm -f "$RUNNER_TEMP/stg/keys.json"
+          echo "残り D1: $(npx --yes wrangler@${WRANGLER_VERSION} d1 list --json | jq -c '[.[] | select(.name|startswith("reyz-contact")) | .name]')"
+          echo "残り Worker: $(curl -sS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts" | jq -c '[.result[]?.id]')"
+          echo "本番用 D1 の行数（0 のはず）: $(npx --yes wrangler@${WRANGLER_VERSION} d1 execute reyz-contact-ledger --remote --config /tmp/cfg/wrangler.json --json --command 'SELECT (SELECT count(*) FROM cases) c, (SELECT count(*) FROM nonces) n' | jq -c '.[0].results')"

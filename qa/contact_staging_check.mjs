@@ -79,7 +79,15 @@ if (meta.action) {
 } else {
   await check('B4', 'action を返さないトークンは他社受付で拒否', browser(`https://${meta.host}`, body('b4', { turnstile: DUMMY })), { status: 403, codes: ['action-mismatch'] });
 }
-writeFileSync(`${dir}/result.json`, JSON.stringify({ run, base: base.replace(/\/\/[^.]+\./, '//***.'), concKey: JSON.parse(body('conc')).submission_key, receipts, results }, null, 1));
+// 自社フォームの経路（ブラウザ相当の POST＋本物の siteverify＋台帳）: 受付番号が返り、同じ送信キーの再到着は同じ番号、同じトークンの別送信は拒否
+const OWN = 'https://staging.invalid';
+const o1 = await check('F1', '自社フォーム: 検証済みで受け付け、受付番号を返す（台帳に1行）', browser(OWN, body('f1', { turnstile: DUMMY })), { status: 200, receipt: true });
+const o2 = await check('F2', '自社フォーム: 同じ送信キーの再到着は同じ受付番号（重複1件）', browser(OWN, body('f1', { turnstile: DUMMY })), { status: 200, receipt: true });
+results.push({ id: 'F2b', name: 'F1 と F2 の受付番号が同じ', pass: !!o1.receipt && o1.receipt === o2.receipt, receipts: [o1.receipt, o2.receipt] });
+console.log(`${o1.receipt && o1.receipt === o2.receipt ? 'PASS' : 'FAIL'} F2b 同じ受付番号 ${o1.receipt} ${o2.receipt}`);
+await check('F3', '自社フォーム: 同じトークンで別の送信は拒否（token_hash UNIQUE、T02-04）', browser(OWN, body('f3', { turnstile: DUMMY })), { status: 403, codes: ['token-reused'] });
+await check('F4', '自社フォーム: Turnstile なしは拒否（UNVERIFIED_POLICY=reject）', browser(OWN, body('f4')), { status: 403 });
+writeFileSync(`${dir}/result.json`, JSON.stringify({ run, base: base.replace(/\/\/[^.]+\./, '//***.'), concKey: JSON.parse(body('conc')).submission_key, ownKey: JSON.parse(body('f1')).submission_key, receipts, results }, null, 1));
 const fails = results.filter(r => !r.pass).length;
 console.log(`summary: ${results.length - fails}/${results.length} PASS`);
 process.exit(fails ? 1 : 0);
