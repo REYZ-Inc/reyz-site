@@ -146,3 +146,9 @@ CEO 承認（2026-12-01）の合意案・段階1。AI は使わない。
 | 控えの縮小 | 担当画面の稼働後、`contact@` への控えは受付番号・種別・担当画面へのリンクのみにする |
 
 導入の順序: (a) Worker の台帳対応（済） → (c) フォームの `submission_key` と受付番号表示（済） → (d) 担当画面・利用企業の分離（済、設定が無い間は閉じたまま） → (b) D1 作成・移行・binding・cron・Access アプリケーション（Cloudflare の鍵に D1 の権限が要る。本番配備は CEO 承認）。
+
+(b) の状態（2026-12-13）: D1 `reyz-contact-ledger`（APAC）を作成し表を適用（本物の Cloudflare での試験 12/12 合格、run 49086381985）。`wrangler.toml` に binding `LEDGER` と毎時 cron（`23 * * * *`）を追加。Access アプリケーションは未作成のため担当画面は 503 で閉じたまま（鍵に Access の権限が無い）。
+
+本番反映の確かめ方と切り戻し:
+- 確かめ方: 配備後に本物のフォームから 1 件送り、受付番号が表示され、`cases` に 1 行・`mail_copy` が `accepted:` になることを読むだけの照会で確かめる。毎時の cron は Workers Logs の `ledger_stale` / `ledger_purge` で確かめる。
+- 切り戻し: main で該当マージを revert（contact-worker が binding なしで再配備＝従来動作）。急ぐ時は Cloudflare の Workers → reyz-contact → Deployments から前の版へ戻す。台帳のデータは D1 に残る（消さない）。台帳に書けない障害では受付はメールで続く（上の「台帳の障害」）。
