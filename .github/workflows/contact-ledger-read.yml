@@ -1,0 +1,25 @@
+# 一時の読むだけ照会（本番反映後の確認、2026-12-13）。本番 D1 reyz-contact-ledger に SELECT だけを送る。何も変更しない。確認後に外す。
+name: contact-ledger-read
+on:
+  push:
+    branches: [claude/project-thread-cbqz0x]
+    paths: ['.github/workflows/contact-ledger-read.yml']
+permissions:
+  contents: read
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: cloudflare
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_WORKERS_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - name: 台帳を読む（SELECT のみ。本文・連絡先は出さない）
+        run: |
+          printf '{"name":"read-only","main":"x.js","compatibility_date":"2026-09-01","d1_databases":[{"binding":"L","database_name":"reyz-contact-ledger","database_id":"3f834073-8a6f-42b5-aab4-fa0ec246b48a"}]}' > /tmp/w.json
+          q() { npx --yes wrangler@4.142.0 d1 execute reyz-contact-ledger --remote --config /tmp/w.json --json --command "$1" | jq -c '.[0].results'; }
+          echo "全件: $(q "SELECT count(*) n FROM cases")"
+          echo "受付 R-20261213-CPB895NH: $(q "SELECT id, tenant, type, verified, honeypot, status, mail_copy, (submission_key IS NOT NULL) has_key, (token_hash IS NOT NULL) has_token_hash, created_at FROM cases WHERE id='R-20261213-CPB895NH'")"
+          echo "監査イベント: $(q "SELECT kind, actor, detail FROM case_events WHERE case_id='R-20261213-CPB895NH' ORDER BY at")"
