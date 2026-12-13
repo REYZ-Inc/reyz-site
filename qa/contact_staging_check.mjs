@@ -21,7 +21,13 @@ if (mode === 'gen') {
     'stg-a': { origins: [`https://${host}`], mail_to: 'stg-a@example.invalid', name: '試験A', ...(action ? { action } : {}), server_keys: [{ kid: 'stg-a-1', x: A.x }, { kid: 'stg-a-old', x: A.x, revoked: true }] },
     'stg-b': { origins: ['https://other.example'], mail_to: 'stg-b@example.invalid', name: '試験B', server_keys: [{ kid: 'stg-b-1', x: B.x }] },
   };
-  writeFileSync(`${dir}/tenants.json`, JSON.stringify(tenants));
+  writeFileSync(`${dir}/tenants.json`, JSON.stringify({ ...tenants, 'stg-off': { origins: ['https://off.example'], mail_to: 'stg-off@example.invalid', server_keys: [{ kid: 'stg-off-1', x: A.x }] } }));
+  // D1 の表 tenants（企業数の拡張）: 表だけに登録した企業 stg-d1、環境変数では有効だが表で停止した企業 stg-off
+  const q = v => "'" + JSON.stringify(v).replace(/'/g, "''") + "'";
+  writeFileSync(`${dir}/tenants_d1.sql`, [
+    `INSERT OR REPLACE INTO tenants (id, data, updated_at) VALUES ('stg-d1', ${q({ origins: ['https://d1.example'], mail_to: 'stg-d1@example.invalid', server_keys: [{ kid: 'stg-d1-1', x: B.x }] })}, ${Date.now()});`,
+    `INSERT OR REPLACE INTO tenants (id, data, updated_at) VALUES ('stg-off', ${q({ origins: ['https://off.example'], mail_to: 'stg-off@example.invalid', disabled: true, server_keys: [{ kid: 'stg-off-1', x: A.x }] })}, ${Date.now()});`,
+  ].join('\n') + '\n');
   writeFileSync(`${dir}/meta.json`, JSON.stringify({ host, action }));
   console.log(`gen: host=${host} action=${action || '(なし: 試験用キーは action を返さない → ブラウザ受付の合格は action-mismatch で止まる想定)'}`);
   process.exit(0);
@@ -79,15 +85,24 @@ if (meta.action) {
 } else {
   await check('B4', 'action を返さないトークンは他社受付で拒否', browser(`https://${meta.host}`, body('b4', { turnstile: DUMMY })), { status: 403, codes: ['action-mismatch'] });
 }
-// 自社フォームの経路（ブラウザ相当の POST＋本物の siteverify＋台帳）: 受付番号が返り、同じ送信キーの再到着は同じ番号、同じトークンの別送信は拒否
+// 自社フォームの経路（ブラウザ相当の POST＋本物の siteverify＋台帳）
 const OWN = 'https://staging.invalid';
-const o1 = await check('F1', '自社フォーム: 検証済みで受け付け、受付番号を返す（台帳に1行）', browser(OWN, body('f1', { turnstile: DUMMY })), { status: 200, receipt: true });
-const o2 = await check('F2', '自社フォーム: 同じ送信キーの再到着は同じ受付番号（重複1件）', browser(OWN, body('f1', { turnstile: DUMMY })), { status: 200, receipt: true });
-results.push({ id: 'F2b', name: 'F1 と F2 の受付番号が同じ', pass: !!o1.receipt && o1.receipt === o2.receipt, receipts: [o1.receipt, o2.receipt] });
-console.log(`${o1.receipt && o1.receipt === o2.receipt ? 'PASS' : 'FAIL'} F2b 同じ受付番号 ${o1.receipt} ${o2.receipt}`);
-await check('F3', '自社フォーム: 同じトークンで別の送信は拒否（token_hash UNIQUE、T02-04）', browser(OWN, body('f3', { turnstile: DUMMY })), { status: 403, codes: ['token-reused'] });
-await check('F4', '自社フォーム: Turnstile なしは拒否（UNVERIFIED_POLICY=reject）', browser(OWN, body('f4')), { status: 403 });
-writeFileSync(`${dir}/result.json`, JSON.stringify({ run, base: base.replace(/\/\/[^.]+\./, '//***.'), concKey: JSON.parse(body('conc')).submission_key, ownKey: JSON.parse(body('f1')).submission_key, receipts, results }, null, 1));
+// F1（T02-05）: 同じトークンで別々の送信を20件同時に → 受け付けは1件だけ（token_hash UNIQUE が本物の D1 で原子的）
+const par = await Promise.all(Array.from({ length: 20 }, (_, i) => browser(OWN, body('f1_' + i, { turnstile: DUMMY })).then(async r => ({ i, s: r.status, j: await r.json().catch(() => ({})) })).catch(e => ({ i, s: 0, j: { error: String(e) } }))));
+const wins = par.filter(p => p.s === 200 && /^R-/.test(p.j.receipt || ''));
+const f1pass = wins.length === 1 && par.filter(p => p.s === 403 && JSON.stringify(p.j.codes) === '["token-reused"]').length === 19;
+results.push({ id: 'F1', name: '同じトークン・別の送信20件を同時に → 受付1件・残り19件は token-reused（T02-05）', pass: f1pass, statuses: par.map(p => p.s) });
+console.log(`${f1pass ? 'PASS' : 'FAIL'} F1 同時20件 statuses=${JSON.stringify(par.map(p => p.s))}`);
+const win = wins[0] || { i: 0, j: {} };
+const o2 = await check('F2', '受け付けた送信の再到着は同じ受付番号（重複1件）', browser(OWN, body('f1_' + win.i, { turnstile: DUMMY })), { status: 200, receipt: true });
+results.push({ id: 'F2b', name: 'F1 と F2 の受付番号が同じ', pass: !!win.j.receipt && win.j.receipt === o2.receipt, receipts: [win.j.receipt, o2.receipt] });
+console.log(`${win.j.receipt && win.j.receipt === o2.receipt ? 'PASS' : 'FAIL'} F2b 同じ受付番号 ${win.j.receipt} ${o2.receipt}`);
+await check('F3', '同じ送信キーで本文だけ違う → 409（上書き・混同なし、T02-06）', browser(OWN, body('f1_' + win.i, { turnstile: DUMMY, message: '本文を差し替えた2回目' })), { status: 409 });
+await check('F4', 'Turnstile なしは拒否（UNVERIFIED_POLICY=reject）', browser(OWN, body('f4')), { status: 403 });
+// D1 の表の企業（企業数の拡張・登録解除）
+await check('D1', '表だけに登録した企業の署名受付は通る', signed(body('d1'), { keyid: 'stg-d1-1', key: KB }), { status: 200, receipt: true });
+await check('D2', '環境変数では有効でも表で停止した企業は拒否（表が優先、T02-11）', signed(body('d2'), { keyid: 'stg-off-1' }), { status: 401, codes: ['unknown-key'] });
+writeFileSync(`${dir}/result.json`, JSON.stringify({ run, base: base.replace(/\/\/[^.]+\./, '//***.'), concKey: JSON.parse(body('conc')).submission_key, ownKey: JSON.parse(body('f1_' + win.i)).submission_key, receipts, results }, null, 1));
 const fails = results.filter(r => !r.pass).length;
 console.log(`summary: ${results.length - fails}/${results.length} PASS`);
 process.exit(fails ? 1 : 0);
