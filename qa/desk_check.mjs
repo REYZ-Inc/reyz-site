@@ -40,7 +40,7 @@ F('詳細に本文（HTMLは文字のまま）', det.includes('<img src=x onerro
 F('本文のHTMLは実行されない', !(await pg.evaluate(() => window.__xss)) && !(await pg.$('#detail img')));
 await pg.fill('#detail textarea', '確認しました'); await pg.click('text=自分が担当する'); await pg.waitForTimeout(500);
 const after = await pg.$eval('#detail', d => d.innerText);
-F('担当が自分になり記録が増える', after.includes('対応中') && after.includes('担当: tanto@reyz.inc') && /tanto@reyz\.inc　assigned　確認しました/.test(after));
+F('担当が自分になり記録が増える', after.includes('対応中') && after.includes('担当: tanto@reyz.inc') && /tanto@reyz\.inc　担当　確認しました/.test(after) && /自動　受付　検証済み/.test(after));
 await pg.screenshot({ path: path.join(process.env.QA_OUT || '/tmp', 'desk_1280.png') });
 F('ページエラー・ダイアログなし', errs.length === 0);
 console.log(JSON.stringify({ items, fails, errs }, null, 1));

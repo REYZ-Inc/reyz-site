@@ -157,7 +157,9 @@ el('p',{},'お名前: '+c.name+(c.person?'　ご担当者: '+c.person:'')),el('p
 const note=el('textarea',{'aria-label':'メモ'});const acts=el('div',{class:'acts'});
 const go=a=>async()=>{const r=await api('/cases/'+c.id,{method:'POST',headers:{'Content-Type':'application/json','X-Desk':'1'},body:JSON.stringify({action:a,expect:c.status,note:note.value})});if(!r.ok)alert(r.error==='stale'?'ほかの人が先に更新しました。表示を更新します。':'操作できませんでした: '+r.error);show(c.id)};
 acts.append(el('button',{class:'pk',on:go('assign')},'自分が担当する'),el('button',{on:go('reply')},'返信した'),el('button',{on:go('resolve')},'解決'),el('button',{on:go('reopen')},'新規に戻す'),el('button',{on:go('note')},'メモを残す'));
-d.append(note,acts,el('h3',{},'記録'));const ol=el('ol');for(const e of j.events)ol.append(el('li',{},at(e.at)+'　'+e.actor+'　'+e.kind+(e.detail?'　'+e.detail:'')));d.append(ol)}
+d.append(note,acts,el('h3',{},'記録'));const ol=el('ol');for(const e of j.events)ol.append(el('li',{},at(e.at)+'　'+(e.actor==='system'?'自動':e.actor)+'　'+(K[e.kind]||e.kind)+(e.detail?'　'+(e.actor==='system'?dt(e.detail):e.detail):'')));d.append(ol)}
+const K={received:'受付',mail_copy:'控えメール',assigned:'担当',replied:'返信済み',resolved:'解決',note:'メモ',purged:'本文・連絡先を削除'};
+const dt=v=>v==='verified'?'検証済み':v==='unverified'?'未検証':v.startsWith('accepted')?'送信を受理':v==='failed'?'送信失敗':v==='unknown'?'結果不明':v==='unknown:stale'?'結果不明（送信中のまま10分）':v.startsWith('retention ')?'保持期間 '+v.slice(10).replace('d','日')+' 経過':v;
 const dur=ms=>ms==null?'—':ms<3600000?Math.round(ms/60000)+'分':(ms/3600000).toFixed(1)+'時間';
 async function kpi(){const k=await api('/metrics');if(!k.ok)return;document.getElementById('kpi').textContent='直近'+k.days+'日　受付 '+k.received+'件　未解決 '+k.open+'件　初回返信 中央値 '+dur(k.first_reply_median_ms)+'　解決 中央値 '+dur(k.resolve_median_ms)+(k.mail_unknown?'　控え結果不明 '+k.mail_unknown+'件':'')}
 filters();list();kpi();
