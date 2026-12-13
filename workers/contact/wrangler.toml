@@ -20,6 +20,14 @@ name = "CONTACT_RL"
 namespace_id = "1001"
 simple = { limit = 5, period = 60 }
 
+[[d1_databases]]                     # 受付台帳（§12、ADR-0017 段階1b）。2026-12-13 作成（APAC）、表は migrations/0001_ledger.sql
+binding = "LEDGER"
+database_name = "reyz-contact-ledger"
+database_id = "3f834073-8a6f-42b5-aab4-fa0ec246b48a"
+
+[triggers]                           # 毎時: 保持期間を過ぎた本文の削除と、控えの結果不明（sending 滞留）の検出 → contact-watch が noc@ へ
+crons = ["23 * * * *"]
+
 [vars]
 ALLOWED_ORIGINS = "https://reyz.inc,https://www.reyz.inc"   # フォームを置くページの origin（他からの POST は 403）
 MAIL_TO = "contact@reyz.inc"                                  # 控えの宛先（送信者への確認メールの返信先にもなる）

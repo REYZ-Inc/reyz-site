@@ -101,7 +101,7 @@ AI は秘密の値を持たない。読むのは配備結果・記録・e2e の�
 ## 8. 意図的に含めないもの
 
 - staging 環境の常設（CI 内起動で代替。理由: 本番ドメインに試験用の入口を置かない、費用と名前を増やさない）
-- 受信箱の自動検査（AI にメール読み取り権限を渡さない。必要なら専用受信箱と限定権限を別途設計）
+- 受信箱の自動検査（AI にメール読み取り権限を渡さない。専用の受付台帳と担当画面で扱う: §12）
 - 鍵なし認証（Cloudflare Workers → Google では不可。ローテーションで代替）
 
 ## 9. 運用手順
@@ -120,6 +120,8 @@ ADR-0001（Cloudflare 出口）、0003（プロビジョニング層）、0004�
 
 ## 11. 変更履歴
 
+- 2026-12-01 v3.0: 受付台帳（D1）と担当画面の段階1（ADR-0017、§12）。Worker は binding `LEDGER` があるとき受付を確定してから受付番号を返し、同じ送信操作の再到着でメールを再送しない。binding が無ければ従来動作。
+
 - 2026-09-29 v1: 初版。障害（`#turnstile` id 衝突、`turnstile.ready()`）を機に、PR 関門を CI 内フルスタック化。
 - 2026-09-29 v2: 送信主体を `no-reply@` 実ユーザーに分離し、ドメイン全体の委任を OAuth 同意に置き換え（ADR-0007）。Worker の secret を GitHub Secrets から宣言的に同期。段階 2（MTA-STS / TLS-RPT / Postmaster Tools / security.txt）と段階 3（証跡の日次保管、AI 専用 GitHub App）は次版。
 - 2026-09-30 v2.1: OAuth へ切替完了（実送信で差出人・受信トレイ・記録を確認）。サービスアカウント経路を Worker・workflow から削除。secret 同期を完全宣言型（管理対象外の削除）に。記録に認証方式 `auth`。同意を個人口座で行った事故（`docs/incidents/2026-09-30-…`）の再発防止として同意の自動化を ADR-0008 で扱う。
@@ -127,3 +129,26 @@ ADR-0001（Cloudflare 出口）、0003（プロビジョニング層）、0004�
 - 2026-09-30 v2.4: 前提の検査 `ops-check`（`infra/ops/check.mjs`）: 1 回設定の完了確認と週 1 の定期確認を、何も変更しない検査で機械化（Cloudflare トークンの権限、Turnstile 秘密キー、OAuth クライアント・リダイレクト URI・シークレット、リフレッシュトークンと同意した口座、GitHub App の鍵・権限・インストール先、受け取りページの公開値）。
 - 2026-09-30 v2.3: 段階 0 の強化（ADR-0009 段階 0）: PKCE（RFC 9700 の推奨。貼る文字列に verifier を同梱し手順は不変）、本番 e2e を `dry_run='token'` にして毎日実行（同意の失効を送信前に検知）、Turnstile 回転の無人化（`turnstile-rotate`）、全アクションの SHA 固定＋Dependabot、OpenSSF Scorecard の常設、`contact-worker` の起動条件に関門が読む全ファイルを追加、運用 workflow 共通スクリプト `infra/ops/`。
 - 2026-09-30 v2.2: 同意の自動化（ADR-0008）: 受け取りページ `site/oauth/callback.html`、`infra/oauth/consent.mjs`、workflow `oauth-consent`（口座の機械検証・Secret 更新・配備・旧トークン失効・issue への記録）、GitHub App「REYZ Ops」。Worker は Gmail の 401 で 1 回だけ取り直す。要件 R8 を追加。
+
+## 12. 受付台帳と担当画面（v3 段階1、ADR-0017）
+
+CEO 承認（2026-12-01）の合意案・段階1。AI は使わない。
+
+| 項目 | 内容 |
+|---|---|
+| 正本 | Cloudflare D1（binding `LEDGER`）。表 `cases`（受付）と `case_events`（監査イベント）。定義は `workers/contact/migrations/0001_ledger.sql` |
+| 確定 | 受付と `received` イベントを `batch`（1 トランザクション）で確定してから受付番号 `R-YYYYMMDD-XXXXXXXX` を返す。控えメールの結果（`accepted:<Gmail ID>` / `failed` / `unknown`）を追記する。Gmail の受理は受信トレイ到達とは別 |
+| 重複 | フォームが確認ごとに `submission_key`（16〜64 文字、英数 `_-`）を送る。同じキー・同じ内容 → 同じ受付番号、メールを再送しない。重複照会は読むだけでレート制限より前に行う（再到着を 429 にしない）。控えは `pending`（未着手）か `failed` のときだけ、条件付き UPDATE で送信権（`sending`）を 1 回だけ取ってから送る。`sending` が 10 分続けば `unknown` にし、再送せず担当画面と contact-watch（`mail_unknown`）に出す。同じキーで内容が違う → 409 `conflict`。並行到着は UNIQUE 制約で 1 件に確定（`CONTACT-RECEIPT-01` の受付側の解） |
+| 台帳の障害 | 台帳に書けなくても、メールで受付を続ける（`ledger_error` をログ）。binding が無い環境は従来動作 |
+| 個人情報 | 本文・連絡先は台帳にだけ保存し、ログに書かない。解決後 90 日で本文・連絡先を消す（`scheduled` の `purgeExpired`。行と `purged` イベントは残す） |
+| 担当画面 | `/api/desk`（`src/desk.js`）。Cloudflare Access（Google Workspace SSO・多要素認証）＋ Worker 側で JWT（RS256・kid・iss・aud・exp）を検証。設定 `ACCESS_TEAM_DOMAIN`・`ACCESS_AUD`・`DESK_MEMBERS`（担当者のメール→企業 ID の配列）が無ければ 503。一覧・詳細・担当・返信・解決・メモ・効果欄（直近 30 日の受付件数・未解決・初回返信と解決の中央値）。変更は同一 origin・JSON・`X-Desk: 1` のときだけ、状態更新と記録を 1 トランザクションで行い、同時操作は 409 |
+| 利用企業（他社提供） | 表 `cases.tenant`。自社サイト（`ALLOWED_ORIGINS`）は `TENANT`（既定 `reyz`）。他社サイトは `TENANTS`（JSON: 企業 ID → `origins`・`mail_to`・`name`）に登録したサイトだけ受け付け、その企業の宛先へ控えを送り、CORS はそのサイトにだけ許す。他社サイトの受付では REYZ の名前で確認メールを送らない（受付番号はフォームに表示）。担当者は所属企業の受付だけ読める。Origin はブラウザ外から偽れるため、それだけで企業を決めない: 他社サイトは Turnstile の検証が必須で、siteverify のホスト名がその企業の登録サイト（https のみ）と一致した時だけ受け付ける。未検証受付（accept-flagged）と CI 用の `TURNSTILE_HOSTNAMES` は自社にだけ効く。企業ごとの秘密鍵は `secret_env`（`TURNSTILE_SECRET_*`、未設定なら 503）。Turnstile の再利用検知は即時でない（公式: eventually consistent）ため、検証済みトークンの SHA-256 を `cases.token_hash`（UNIQUE）に入れ、同じトークンでの 2 件目は台帳で原子的に拒む（403 `token-reused`）。他社サイトは台帳が無い・確定できない時は受け付けない（503）。ウィジェットの `action` は企業ごとの登録値（既定 `contact`）と一致が必要、`disabled: true` の企業は新しい受付を拒む。サーバー間受付: `Signature-Input`/`Signature`（RFC 9421、Ed25519、要素は `"@method" "@target-uri" "content-digest"` 固定、`created`・`expires`（300 秒以内）・`nonce`・`keyid`・`alg="ed25519"`・`tag="reyz-contact"` 必須）と `Content-Digest`（RFC 9530 sha-256）。REYZ は公開鍵だけを持つ（`TENANTS[企業].server_keys = [{kid, x, revoked?}]`）。企業は鍵から決め、Origin・Turnstile は使わない。nonce は表 `nonces` に UNIQUE で記録し再利用を拒む（1 日で削除）。台帳が無ければ 503。控えの送信が失敗した受付の再到着（同じ送信キー・同じ内容・同じ企業）は Turnstile を再検証せず初回の検証結果を引き継ぎ、控えは 1 回だけ送る（トークンは 1 回しか使えないため）。別企業の送信キーは 409 |
+| 控えの縮小 | 担当画面の稼働後、`contact@` への控えは受付番号・種別・担当画面へのリンクのみにする |
+
+導入の順序: (a) Worker の台帳対応（済） → (c) フォームの `submission_key` と受付番号表示（済） → (d) 担当画面・利用企業の分離（済、設定が無い間は閉じたまま） → (b) D1 作成・移行・binding・cron・Access アプリケーション（Cloudflare の鍵に D1 の権限が要る。本番配備は CEO 承認）。
+
+(b) の状態（2026-12-13）: D1 `reyz-contact-ledger`（APAC）を作成し表を適用（本物の Cloudflare での試験 12/12 合格、run 49086381985）。`wrangler.toml` に binding `LEDGER` と毎時 cron（`23 * * * *`）を追加。Access アプリケーションは未作成のため担当画面は 503 で閉じたまま（鍵に Access の権限が無い）。
+
+本番反映の確かめ方と切り戻し:
+- 確かめ方: 配備後に本物のフォームから 1 件送り、受付番号が表示され、`cases` に 1 行・`mail_copy` が `accepted:` になることを読むだけの照会で確かめる。毎時の cron は Workers Logs の `ledger_stale` / `ledger_purge` で確かめる。
+- 切り戻し: main で該当マージを revert（contact-worker が binding なしで再配備＝従来動作）。急ぐ時は Cloudflare の Workers → reyz-contact → Deployments から前の版へ戻す。台帳のデータは D1 に残る（消さない）。台帳に書けない障害では受付はメールで続く（上の「台帳の障害」）。

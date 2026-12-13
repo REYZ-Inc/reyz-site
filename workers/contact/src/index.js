@@ -10,6 +10,10 @@
    依存ライブラリなし（fetch のみ）。秘密は Worker の secret（GMAIL_OAUTH_CLIENT_ID / GMAIL_OAUTH_CLIENT_SECRET / GMAIL_OAUTH_REFRESH_TOKEN / TURNSTILE_SECRET_KEY）。
    secret の正本は GitHub Secrets（.github/workflows/contact-worker.yml が配備のたびに宣言的に同期する）。 */
 
+import { handleDesk, DESK_PATH } from './desk.js';
+import { isSigned, verifySigned } from './signed.js';
+import { recordCase, recordMail, purgeExpired, flagStale, lookupDuplicate, claimMail, KEY_RE, tokenDigest } from './ledger.js';
+
 const PATH = '/api/contact';
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const GMAIL_SEND_URL = 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send';
@@ -20,7 +24,15 @@ const REQUIRED_ENV = ['TURNSTILE_SECRET_KEY', 'MAIL_TO', 'MAIL_FROM', 'GMAIL_OAU
 
 export default {
   async fetch(request, env) {
-    return handle(request, env, { fetch: (...a) => fetch(...a), now: () => Date.now() });
+    const deps = { fetch: (...a) => fetch(...a), now: () => Date.now() };
+    if (new URL(request.url).pathname.startsWith(DESK_PATH)) return handleDesk(request, env, deps);   // 担当画面（§12、ADR-0017 段階1d）
+    return handle(request, env, deps);
+  },
+  // 保持期間を過ぎた解決済み案件の本文・連絡先を削除（cron は台帳の binding と同時に設定。§12）
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(purgeExpired(env.LEDGER, Date.now()).then(r => log({ event: 'ledger_purge', ...r })).catch(err => log({ event: 'ledger_purge', ok: false, detail: String(err).slice(0, 200) })));
+    // 控えの結果が分からない受付（sending のまま滞留 / unknown）を数える。1 件でもあれば contact イベントのエラーとして記録し、contact-watch が noc@ へ通知する
+    ctx.waitUntil(flagStale(env.LEDGER, Date.now()).then(r => log(r.unknown ? { event: 'contact', ok: false, error: 'mail_unknown', ...r } : { event: 'ledger_stale', ...r })).catch(err => log({ event: 'ledger_stale', ok: false, detail: String(err).slice(0, 200) })));
   }
 };
 
@@ -30,12 +42,70 @@ export async function handle(request, env, deps) {
   const started = deps.now();
   const url = new URL(request.url);
   if (url.pathname !== PATH) return json({ ok: false, error: 'not_found' }, 404);
-  if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: baseHeaders({ Allow: 'POST, OPTIONS' }) });
-  if (request.method !== 'POST') return json({ ok: false, error: 'method' }, 405, { Allow: 'POST, OPTIONS' });
-
+  // サーバー間受付（RFC 9421 署名、2者合意版 5章 方式B）: 企業は署名の鍵で決まり、Origin・Turnstile は使わない
+  if (isSigned(request)) {
+    if (request.method !== 'POST') return json({ ok: false, error: 'method' }, 405, { Allow: 'POST' });
+    if (Number(request.headers.get('Content-Length') || 0) > LIMITS.body) return json({ ok: false, error: 'too_large' }, 413);
+    const bodyText = await request.clone().text();
+    if (bodyText.length > LIMITS.body) return json({ ok: false, error: 'too_large' }, 413);
+    const v = await verifySigned(request, bodyText, env, env.LEDGER, deps.now());
+    if (!v.ok) { log({ event: 'contact', ok: false, error: 'signature', codes: [v.code], ray: request.headers.get('CF-Ray') || '' }); return json({ ok: false, error: 'signature', codes: [v.code] }, v.code === 'no-ledger' || v.code === 'ledger' ? 503 : 401); }
+    const t = tenantById(env, v.tenantId);
+    if (!t) return json({ ok: false, error: 'origin' }, 403);
+    return await accept(request, { ...env, MAIL_TO: t.mailTo, BRAND: t.name, TENANT: t.id, EXTERNAL: '1', SIGNED: '1' }, deps, [], started);
+  }
   const origins = allowedOrigins(env);
   const origin = request.headers.get('Origin') || '';
-  if (!origins.includes(origin)) return json({ ok: false, error: 'origin' }, 403);
+  // 利用企業の判定（他社サイトへの提供）: 自社の origin は TENANT、TENANTS に登録したサイトはその企業。どれでもなければ拒否
+  const tenant = resolveTenant(env, origin);
+  const cors = tenant && tenant.external ? { 'Access-Control-Allow-Origin': origin, Vary: 'Origin' } : {};
+  if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: baseHeaders({ Allow: 'POST, OPTIONS', ...(tenant && tenant.external ? { ...cors, 'Access-Control-Allow-Methods': 'POST', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Max-Age': '600' } : {}) }) });
+  if (request.method !== 'POST') return json({ ok: false, error: 'method' }, 405, { Allow: 'POST, OPTIONS' });
+  if (!tenant) return json({ ok: false, error: 'origin' }, 403);
+  // 他社サイト: Origin はブラウザ外から偽れるため、それだけで企業を決めない（T02）。Turnstile の検証を必須にし、
+  // siteverify が返すホスト名（ウィジェットが実際に解かれたサイト）がその企業の登録サイトと一致した時だけ受け付ける。
+  // CI 用の TURNSTILE_HOSTNAMES の上書きと未検証受付（accept-flagged）は自社にだけ効く。企業ごとの秘密鍵は secret_env で指定できる。
+  if (tenant.external) {
+    if (!env.LEDGER) { log({ event: 'contact', ok: false, error: 'not_configured', tenant: tenant.id, missing: ['LEDGER'] }); return withHeaders(json({ ok: false, error: 'not_configured' }, 503), cors); }
+    const secret = tenant.secretEnv ? env[tenant.secretEnv] : env.TURNSTILE_SECRET_KEY;
+    if (!secret) { log({ event: 'contact', ok: false, error: 'not_configured', tenant: tenant.id, missing: [tenant.secretEnv || 'TURNSTILE_SECRET_KEY'] }); return withHeaders(json({ ok: false, error: 'not_configured' }, 503), cors); }
+    const tenv = { ...env, MAIL_TO: tenant.mailTo, BRAND: tenant.name, TENANT: tenant.id, EXTERNAL: '1', TURNSTILE_SECRET_KEY: secret, TURNSTILE_HOSTNAMES: '', UNVERIFIED_POLICY: 'reject', TURNSTILE_ACTION: tenant.action };
+    return withHeaders(await accept(request, tenv, deps, tenant.origins, started), cors);
+  }
+  return await accept(request, { ...env, MAIL_TO: tenant.mailTo, BRAND: tenant.name, TENANT: tenant.id, EXTERNAL: '' }, deps, origins, started);
+}
+
+/* 利用企業の解決。TENANTS（JSON）: {"企業ID": {"origins": ["https://..."], "mail_to": "控えの宛先", "name": "表示名", "secret_env": "TURNSTILE_SECRET_企業（任意）"}}。
+   自社（ALLOWED_ORIGINS）は env.TENANT（既定 reyz）・MAIL_TO・REYZ。未登録の origin は null（受け付けない）。 */
+export function resolveTenant(env, origin) {
+  if (!origin) return null;
+  if (allowedOrigins(env).includes(origin)) return { id: env.TENANT || 'reyz', mailTo: env.MAIL_TO, name: env.BRAND || 'REYZ', external: false };
+  let map = {}; try { map = JSON.parse(env.TENANTS || '{}'); } catch (err) { return null; }
+  for (const [id, t] of Object.entries(map)) {
+    if (!/^[a-z0-9-]{2,40}$/.test(id) || id === (env.TENANT || 'reyz') || !t || !Array.isArray(t.origins) || typeof t.mail_to !== 'string' || !EMAIL_RE.test(addressOf(t.mail_to))) continue;
+    if (!t.origins.includes(origin)) continue;
+    if (t.disabled === true) return null;   // 登録解除（停止）した企業: 新しい受付を拒む（T02-11）
+    const origins = t.origins.filter(o => typeof o === 'string' && /^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(o));
+    if (!origins.includes(origin)) continue;   // https の正しい形の origin だけ（Turnstile のホスト名照合に使う）
+    const secretEnv = typeof t.secret_env === 'string' && /^TURNSTILE_SECRET_[A-Z0-9_]{1,40}$/.test(t.secret_env) ? t.secret_env : '';
+    const action = typeof t.action === 'string' && /^[A-Za-z0-9_-]{1,32}$/.test(t.action) ? t.action : 'contact';
+    return { id, mailTo: t.mail_to, name: typeof t.name === 'string' && t.name ? t.name.slice(0, 60) : id, external: true, origins, secretEnv, action };
+  }
+  return null;
+}
+function tenantById(env, id) {
+  let map = {}; try { map = JSON.parse(env.TENANTS || '{}'); } catch (err) { return null; }
+  const t = map[id];
+  if (!t || t.disabled === true || typeof t.mail_to !== 'string' || !EMAIL_RE.test(addressOf(t.mail_to))) return null;
+  return { id, mailTo: t.mail_to, name: typeof t.name === 'string' && t.name ? t.name.slice(0, 60) : id };
+}
+function withHeaders(res, extra) {
+  if (!Object.keys(extra).length) return res;
+  const h = new Headers(res.headers); for (const [k, v] of Object.entries(extra)) h.set(k, v);
+  return new Response(res.body, { status: res.status, headers: h });
+}
+
+async function accept(request, env, deps, origins, started) {
 
   const missing = REQUIRED_ENV.filter(k => !env[k]);
   if (missing.length) { log({ event: 'contact', ok: false, error: 'not_configured', missing }); return json({ ok: false, error: 'not_configured' }, 503); }
@@ -53,7 +123,11 @@ export async function handle(request, env, deps) {
   if (errors.length) return json({ ok: false, error: 'validation', fields: errors }, 400);
 
   const ip = request.headers.get('CF-Connecting-IP') || '';
-  const meta = { at: formatJst(deps.now()), country: request.headers.get('CF-IPCountry') || '', ray: request.headers.get('CF-Ray') || '', client: fields.client };
+  const meta = { origin: request.headers.get('Origin') || '', at: formatJst(deps.now()), country: request.headers.get('CF-IPCountry') || '', ray: request.headers.get('CF-Ray') || '', client: fields.client };
+  // 同じ送信操作の再到着（通信断での再送など）は、レート制限より前に読むだけで判定し、同じ受付番号を返す（§12）
+  const dup = await lookupDuplicate(env.LEDGER, fields, env.TENANT || 'reyz');
+  if (dup && dup.conflict) { log({ event: 'contact', ok: false, error: 'conflict', ray: meta.ray }); return json({ ok: false, error: 'conflict' }, 409); }
+  if (dup && !dup.resend && !fields.dry_run) { log({ event: 'contact', ok: true, duplicate: true, receipt: dup.receipt, ray: meta.ray }); return json({ ok: true, receipt: dup.receipt, duplicate: true }); }
   const rl = await rateLimit(env, ip);
   if (!rl.ok) { log({ event: 'contact', ok: false, error: 'rate_limited', ray: meta.ray }); return json({ ok: false, error: 'rate_limited' }, 429, { 'Retry-After': '60' }); }
 
@@ -61,7 +135,11 @@ export async function handle(request, env, deps) {
   let verified = false, codes = ['missing-input-response'];
   // siteverify が返す hostname（ウィジェットが解かれたサイト）は、既定では許可 origin のホスト名と一致を要求。CI（公式テストキーは example.com を返す）は TURNSTILE_HOSTNAMES で上書き
   const hosts = String(env.TURNSTILE_HOSTNAMES || '').split(',').map(x => x.trim()).filter(Boolean);
-  if (fields.turnstile) { const ts = await verifyTurnstile(deps, env.TURNSTILE_SECRET_KEY, fields.turnstile, ip, hosts.length ? hosts : origins.map(o => new URL(o).hostname)); verified = ts.ok; codes = ts.ok ? [] : ts.codes; }
+  if (env.SIGNED) { verified = true; codes = []; }   // 署名で企業のサーバーからの送信と確かめ済み（Turnstile は使わない）
+  // 確定済みの受付の再到着（控えが未送信・失敗、T02-10）: 同じ送信キー・同じ内容なら、初回の検証結果を引き継ぐ。
+  // Turnstile のトークンは 1 回しか使えないため、再検証すると正しい再送まで拒んでしまう。控えは claimMail で 1 回だけ
+  else if (dup && dup.resend) { verified = dup.verified; codes = verified ? [] : ['retry-unverified']; }
+  else if (fields.turnstile) { const ts = await verifyTurnstile(deps, env.TURNSTILE_SECRET_KEY, fields.turnstile, ip, hosts.length ? hosts : origins.map(o => new URL(o).hostname), !!env.EXTERNAL, env.TURNSTILE_ACTION || ''); verified = ts.ok; codes = ts.ok ? [] : ts.codes; }
   // honeypot（隠しフィールド）に値がある: 人（Turnstile 検証済み）ならブラウザの自動入力とみなして受け付け（控えに注記）、ボット（未検証）は成功を装って捨てる
   const honeypot = !!fields.website;
   if (honeypot && !verified) { log({ event: 'contact', ok: true, honeypot: true, dropped: true, codes, client: meta.client, ray: meta.ray }); return json({ ok: true }); }
@@ -79,16 +157,31 @@ export async function handle(request, env, deps) {
   }
   if (fields.dry_run === 'token') return json({ ok: true, dry_run: true, verified, codes, client: meta.client, rate_limit: rl.skipped ? 'skipped' : 'ok', google_token: true });
 
-  const copy = await gmailSend(deps, env, buildMime(copyMessage(env, fields, meta, verified, codes, honeypot)));
-  if (!copy.ok) { log({ event: 'contact', ok: false, error: 'send', stage: copy.stage || 'copy', status: copy.status, detail: copy.detail, ray: meta.ray }); return json({ ok: false, error: 'send', stage: copy.stage || 'copy', detail: shortCode(copy.detail) }, 502); }
+  // 受付台帳（binding LEDGER があるとき）: 受付を確定してから送る。同じ送信操作の再到着は同じ受付番号を返し、メールを再送しない（§12）
+  const tokenHash = verified ? await tokenDigest(fields.turnstile) : null;
+  const ledger = await recordCase(env.LEDGER, fields, { now: deps.now(), verified, honeypot, rand: deps.rand, tenant: env.TENANT || 'reyz', tokenHash });
+  if (ledger.conflict) { log({ event: 'contact', ok: false, error: 'conflict', ray: meta.ray }); return json({ ok: false, error: 'conflict' }, 409); }
+  if (ledger.replay) { log({ event: 'contact', ok: false, error: 'turnstile', codes: ['token-reused'], ray: meta.ray }); return json({ ok: false, error: 'turnstile', codes: ['token-reused'] }, 403); }
+  // 他社サイトの受付は台帳の確定が前提（トークン再利用の拒否・企業の分離を台帳で担保する）。確定できなければ受け付けない
+  if (env.EXTERNAL && !ledger.stored) { log({ event: 'contact', ok: false, error: 'ledger', tenant: env.TENANT, detail: ledger.error, ray: meta.ray }); return json({ ok: false, error: 'ledger' }, 503); }
+  if (ledger.error) log({ event: 'contact', warn: 'ledger_error', detail: ledger.error, ray: meta.ray });
+  const receipt = ledger.stored ? ledger.receipt : undefined;
+  if (ledger.duplicate && !ledger.resend) { log({ event: 'contact', ok: true, duplicate: true, receipt, ray: meta.ray }); return json({ ok: true, verified, receipt, duplicate: true }); }
+
+  // 控えを送る権利を 1 回だけ取る。取れなければ、別の到着が送信中か結果不明（二重送信を避けて送らない）
+  if (receipt && !(await claimMail(env.LEDGER, receipt, deps.now()))) { log({ event: 'contact', ok: true, duplicate: ledger.duplicate, copy_skipped: true, receipt, ray: meta.ray }); return json({ ok: true, verified, receipt, duplicate: ledger.duplicate || undefined }); }
+  const copy = await gmailSend(deps, env, buildMime(copyMessage(env, fields, meta, verified, codes, honeypot, receipt)));
+  if (receipt) await recordMail(env.LEDGER, receipt, deps.now(), copy);
+  if (!copy.ok) { log({ event: 'contact', ok: false, error: 'send', stage: copy.stage || 'copy', status: copy.status, detail: copy.detail, receipt, ray: meta.ray }); return json({ ok: false, error: 'send', stage: copy.stage || 'copy', detail: shortCode(copy.detail) }, 502); }
+  if (ledger.duplicate) { log({ event: 'contact', ok: true, duplicate: true, resent_copy: true, receipt, ray: meta.ray }); return json({ ok: true, verified, receipt, duplicate: true }); }
   let confirmation = { ok: false, id: '' };
-  if (verified) {   // 送信者への確認メールは、送信者が実在の人であることが確認できたときだけ（未確認の宛先へ自動返信しない）
+  if (verified && !env.EXTERNAL) {   // 他社サイトの受付では REYZ の名前で確認メールを送らない（受付番号はフォームに表示）。送信者への確認メールは、送信者が実在の人であることが確認できたときだけ（未確認の宛先へ自動返信しない）
     confirmation = await gmailSend(deps, env, buildMime(confirmationMessage(env, fields, meta)));
     if (!confirmation.ok) log({ event: 'contact', ok: true, confirmation: false, status: confirmation.status, detail: confirmation.detail, ray: meta.ray });
   }
   // gmail_copy / gmail_confirmation = Gmail が受理して「送信済み」に保存したメッセージ ID（送達の一次証拠）
-  log({ event: 'contact', ok: true, verified, codes, client: meta.client, honeypot, confirmation: confirmation.ok, gmail_copy: copy.id, gmail_confirmation: confirmation.id || '', auth: authMode(env), type: fields.type, country: meta.country, ray: meta.ray, ms: deps.now() - started });
-  return json({ ok: true, verified, confirmation: confirmation.ok });
+  log({ event: 'contact', ok: true, verified, codes, client: meta.client, honeypot, confirmation: confirmation.ok, gmail_copy: copy.id, gmail_confirmation: confirmation.id || '', auth: authMode(env), type: fields.type, country: meta.country, receipt, ledger: ledger.stored ? 'stored' : (ledger.skipped ? 'none' : 'error'), ray: meta.ray, ms: deps.now() - started });
+  return json({ ok: true, verified, confirmation: confirmation.ok, receipt });
 }
 
 /* ---------- 検証 ---------- */
@@ -112,6 +205,8 @@ export function validate(data) {
   take('message', { required: true, multiline: true });
   take('turnstile');
   take('website');
+  // 送信操作ごとのキー（任意）。形式が違えば無視する（拒否しない）。§12
+  fields.submission_key = typeof data.submission_key === 'string' && KEY_RE.test(data.submission_key) ? data.submission_key : '';
   if (fields.email && !errors.includes('email') && !EMAIL_RE.test(fields.email)) errors.push('email');
   // 診断情報（フォーム側の Turnstile 状態）と dry_run は任意。型が違っても拒否せず無視する
   const c = data.client && typeof data.client === 'object' && typeof data.client.turnstile === 'string' ? data.client.turnstile : '';
@@ -142,7 +237,7 @@ function allowedOrigins(env) {
 
 /* ---------- Turnstile ---------- */
 
-async function verifyTurnstile(deps, secret, token, ip, hosts) {
+async function verifyTurnstile(deps, secret, token, ip, hosts, strict = false, action = '') {
   if (!token) return { ok: false, codes: ['missing-input-response'] };
   const body = new URLSearchParams({ secret, response: token });
   if (ip) body.set('remoteip', ip);
@@ -152,7 +247,9 @@ async function verifyTurnstile(deps, secret, token, ip, hosts) {
     j = await res.json();
   } catch (err) { return { ok: false, codes: ['siteverify-unreachable'] }; }
   if (!j || j.success !== true) return { ok: false, codes: (j && j['error-codes']) || ['bad-response'] };
+  if (strict && (!j.hostname || !hosts.length)) return { ok: false, codes: ['hostname-missing'] };   // 他社サイトはホスト名の照合を省けない
   if (j.hostname && hosts.length && !hosts.includes(j.hostname)) return { ok: false, codes: ['hostname-mismatch'] };
+  if (action && j.action !== action) return { ok: false, codes: ['action-mismatch'] };   // 他社サイト: ウィジェットの data-action が登録値と一致すること（別用途のウィジェットのトークンを流用させない）
   return { ok: true };
 }
 
@@ -201,11 +298,12 @@ async function gmailSend(deps, env, mime, retried = false) {
 
 /* ---------- メール本文 ---------- */
 
-function copyMessage(env, f, meta, verified, codes, honeypot) {
+function copyMessage(env, f, meta, verified, codes, honeypot, receipt) {
   const text = [
-    verified ? '[REYZ お問い合わせ]' : '[REYZ お問い合わせ]（未検証: ボット対策の照合なし。差出人アドレスは未確認のため、返信前に内容を確認してください）',
+    verified ? `[${env.BRAND || 'REYZ'} お問い合わせ]` : `[${env.BRAND || 'REYZ'} お問い合わせ]（未検証: ボット対策の照合なし。差出人アドレスは未確認のため、返信前に内容を確認してください）`,
     honeypot ? '（注: 隠しフィールドに値が入っていました。ブラウザの自動入力の可能性が高いですが、内容を確認してください）' : null,
     `受付: ${meta.at}`,
+    receipt ? `受付番号: ${receipt}` : null,
     `ご用件: ${f.type}`,
     `お名前: ${f.name}`,
     f.person ? `ご担当者: ${f.person}` : null,
@@ -214,11 +312,11 @@ function copyMessage(env, f, meta, verified, codes, honeypot) {
     f.message,
     '',
     '--',
-    `送信元: reyz.inc 問い合わせフォーム（国: ${meta.country || '-'} / Ray: ${meta.ray || '-'}）`,
+    `送信元: ${env.EXTERNAL ? (meta.origin || '-') : 'reyz.inc'} 問い合わせフォーム（国: ${meta.country || '-'} / Ray: ${meta.ray || '-'}）`,
     `ボット対策: ${verified ? '検証済み' : '未検証'}${verified ? '' : `（form: ${meta.client || '-'} / siteverify: ${(codes || []).join(',') || '-'}）`}`,
     'このメールに返信すると送信者へ届きます。'
   ].filter(l => l !== null).join('\n');
-  return { from: env.MAIL_FROM, to: env.MAIL_TO, replyTo: f.email, subject: `${verified ? '' : '[未検証] '}[REYZ お問い合わせ] ${f.type}｜${f.name}`, text };
+  return { from: env.MAIL_FROM, to: env.MAIL_TO, replyTo: f.email, subject: `${verified ? '' : '[未検証] '}[${env.BRAND || 'REYZ'} お問い合わせ] ${f.type}｜${f.name}`, text };
 }
 
 function confirmationMessage(env, f, meta) {
@@ -244,7 +342,7 @@ function confirmationMessage(env, f, meta) {
     'REYZ Inc.（株式会社レイズ）',
     'https://reyz.inc'
   ].filter(l => l !== null).join('\n');
-  return { from: env.MAIL_FROM, to: f.email, replyTo: addressOf(env.MAIL_TO), subject: '【REYZ】お問い合わせを受け付けました', text };
+  return { from: env.MAIL_FROM, to: f.email, replyTo: addressOf(env.MAIL_TO), subject: `【${env.BRAND || 'REYZ'}】お問い合わせを受け付けました`, text };
 }
 
 /* ---------- MIME（text/plain; UTF-8; base64） ---------- */
