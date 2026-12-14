@@ -133,3 +133,21 @@ test('機能オフの間は AI の表を読まない（表が未作成の D1 で
   assert.equal((await (await handleDesk(await req('/ai-status'), off, ddeps)).json()).status.reyz.state, 'off');
   assert.deepEqual((await (await handleDesk(await req('/cases/' + a.receipt + '/ai'), off, ddeps)).json()).drafts, []);
 });
+
+test('案内文・本文に無い URL・電話・金額・期日は「要確認」として根拠欄の先頭に出す', async () => {
+  const { db, a } = await setup();
+  db.raw.prepare("INSERT INTO guides (id, tenant, title, body, approved_by, approved_at) VALUES ('G2','reyz','料金2','月額 4,980円 です。詳しくは https://reyz.inc/price をご覧ください。','kenrisha@reyz.inc',?)").run(NOW);
+  const ai = async () => ({ model: 'x', guide_id: 'G2', draft: '月額4980円です（https://reyz.inc/price）。初月は 50% 引きで、3営業日以内に 0120-111-222 からお電話します。', reasons: 'G2' });
+  const r = await makeDraft(db, envOn, { now: () => NOW, ai }, a, 't@reyz.inc');
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.draft.flags, ['0120-111-222', '50%', '3営業日以内']);   // 案内文にある金額・URL は印を付けない
+  assert.ok(r.draft.reasons.startsWith('要確認（案内文・本文に無い語）: 0120-111-222、50%、3営業日以内'));
+  const saved = db.raw.prepare('SELECT reasons FROM ai_drafts WHERE id = ?').get(r.draft.id).reasons;
+  assert.ok(saved.startsWith('要確認'));
+});
+
+test('案内文に合う語だけの下書きには印を付けない', async () => {
+  const { db, a } = await setup();
+  const r = await makeDraft(db, envOn, deps, a, 't@reyz.inc');
+  assert.deepEqual(r.draft.flags, []); assert.ok(!r.draft.reasons.startsWith('要確認'));
+});

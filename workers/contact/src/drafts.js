@@ -23,6 +23,24 @@ export async function aiStatus(db, env, deps, tenants) {
   return out;
 }
 
+/* 下書きの中の「根拠の要る語」（URL・メール・電話・金額・割合・日付）のうち、使った案内文にも問い合わせ本文にも無いものを返す。
+   AI が作った連絡先・料金・期日を担当者が見落とさないよう、下書きの根拠欄の先頭に「要確認」として出す（送信はしない段階なので印を付けるだけ）。 */
+const CHECK = [
+  /https?:\/\/[A-Za-z0-9\-._~:/?#\[\]@!$&'*+,;=%]+[A-Za-z0-9/_\-=#]/g,
+  /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,
+  /0\d{1,4}-?\d{1,4}-?\d{3,4}/g,
+  /(?:¥|￥)\s?[\d,，]+|[\d,，]+(?:\.\d+)?\s?(?:円|万円|千円)/g,
+  /[\d.]+\s?(?:%|％)/g,
+  /\d{1,4}\s?(?:年|月|日|営業日|時間|週間|か月|ヶ月)(?:以内|後)?/g
+];
+const norm = x => String(x || '').normalize('NFKC').replace(/[\s,，]/g, '');
+export function unsupported(draft, sources) {
+  const src = norm(sources.join('\n'));
+  const out = [];
+  for (const re of CHECK) for (const m of String(draft).matchAll(re)) { const t = m[0].trim(); if (t && !src.includes(norm(t)) && !out.includes(t)) out.push(t); }
+  return out;
+}
+
 function draftId(now) { const r = crypto.getRandomValues(new Uint8Array(6)); return 'D-' + now.toString(36) + '-' + [...r].map(b => b.toString(16).padStart(2, '0')).join(''); }
 
 /* 下書きを1件作る。戻り値 { ok, error?, draft? } */
@@ -36,8 +54,11 @@ export async function makeDraft(db, env, deps, row, who) {
   try { res = await deps.ai(input); } catch (err) { return { ok: false, error: 'ai_error' }; }
   if (!res || typeof res.draft !== 'string' || !res.draft.trim()) return { ok: false, error: 'ai_empty' };
   const guide = guides.find(g => g.id === res.guide_id) ? res.guide_id : null;   // 存在しない案内文の ID は採らない
+  const used = guides.find(g => g.id === guide);
+  const flags = unsupported(res.draft, [used ? used.body : '', used ? used.title : '', input.message]);
+  const reasons = (flags.length ? '要確認（案内文・本文に無い語）: ' + flags.join('、') + '　' : '') + String(res.reasons || '');
   const now = deps.now(); const id = draftId(now);
-  const d = { id, case_id: row.id, tenant: row.tenant, model: String(res.model || 'unknown').slice(0, 80), guide_id: guide, draft: res.draft.slice(0, TEXT_MAX), reasons: String(res.reasons || '').slice(0, TEXT_MAX), created_at: now, created_by: who };
+  const d = { id, case_id: row.id, tenant: row.tenant, model: String(res.model || 'unknown').slice(0, 80), guide_id: guide, draft: res.draft.slice(0, TEXT_MAX), reasons: reasons.slice(0, TEXT_MAX), flags, created_at: now, created_by: who };
   await db.batch([
     db.prepare('INSERT INTO ai_drafts (id, case_id, tenant, model, guide_id, draft, reasons, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(d.id, d.case_id, d.tenant, d.model, d.guide_id, d.draft, d.reasons, d.created_at, d.created_by),
     db.prepare('INSERT INTO case_events (case_id, at, actor, kind, detail) VALUES (?, ?, ?, ?, ?)').bind(row.id, now, who, 'ai_draft', id)
