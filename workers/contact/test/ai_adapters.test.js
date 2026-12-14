@@ -34,3 +34,12 @@ test('parseDraft は空の下書きを受け取らない', () => {
   assert.equal(parseDraft('{"draft":"  "}'), null);
   assert.equal(parseDraft('not json'), null);
 });
+
+test('担当画面への AI の接続は AI_DRAFTS=on・鍵・モデル名の3つがそろった時だけ（本番の既定は渡さない）', async () => {
+  const { deskDeps } = await import('../src/index.js');
+  const base = { fetch: async () => { throw new Error('呼ばれてはいけない'); }, now: () => 0 };
+  assert.equal(deskDeps({}, base).ai, undefined);
+  assert.equal(deskDeps({ ANTHROPIC_API_KEY: 'k', AI_MODEL_ANTHROPIC: 'm' }, base).ai, undefined);   // 鍵があっても AI_DRAFTS が無ければ渡さない
+  assert.equal(deskDeps({ AI_DRAFTS: 'on', AI_MODEL_ANTHROPIC: 'm' }, base).ai, undefined);
+  assert.equal(typeof deskDeps({ AI_DRAFTS: 'on', ANTHROPIC_API_KEY: 'k', AI_MODEL_ANTHROPIC: 'm' }, base).ai, 'function');
+});

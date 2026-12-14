@@ -11,6 +11,7 @@
    secret の正本は GitHub Secrets（.github/workflows/contact-worker.yml が配備のたびに宣言的に同期する）。 */
 
 import { handleDesk, DESK_PATH } from './desk.js';
+import { aiFrom } from './ai_adapters.js';
 import { isSigned, verifySigned } from './signed.js';
 import { tenantMap, withTenants } from './tenants.js';
 import { recordCase, recordMail, purgeExpired, flagStale, lookupDuplicate, claimMail, KEY_RE, tokenDigest } from './ledger.js';
@@ -26,7 +27,7 @@ const REQUIRED_ENV = ['TURNSTILE_SECRET_KEY', 'MAIL_TO', 'MAIL_FROM', 'GMAIL_OAU
 export default {
   async fetch(request, env) {
     const deps = { fetch: (...a) => fetch(...a), now: () => Date.now() };
-    if (new URL(request.url).pathname.startsWith(DESK_PATH)) return handleDesk(request, env, deps);   // 担当画面（§12、ADR-0017 段階1d）
+    if (new URL(request.url).pathname.startsWith(DESK_PATH)) return handleDesk(request, env, deskDeps(env, deps));   // 担当画面（§12、ADR-0017 段階1d）
     return handle(request, env, deps);
   },
   // 保持期間を過ぎた解決済み案件の本文・連絡先を削除（cron は台帳の binding と同時に設定。§12）
@@ -38,6 +39,13 @@ export default {
 };
 
 /* ---------- 受付 ---------- */
+
+/* 担当画面にだけ AI の接続を渡す（段階2b）。AI_DRAFTS=on・鍵・モデル名の3つがそろわなければ渡さない＝機能オフ。 */
+export function deskDeps(env, deps) {
+  if (env.AI_DRAFTS !== 'on') return deps;
+  const ai = aiFrom(env, deps);
+  return ai ? { ...deps, ai } : deps;
+}
 
 export async function handle(request, env, deps) {
   const started = deps.now();
