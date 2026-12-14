@@ -3,7 +3,8 @@
      設定（ACCESS_TEAM_DOMAIN / ACCESS_AUD / DESK_MEMBERS）が無ければ 503 で閉じる（開いたままにしない）。
    - DESK_MEMBERS（JSON）: {"担当者のメール": ["企業ID", ...]}。担当者は所属企業の受付だけ読める・変えられる（他社提供時の分離）。
    - 変更は POST（JSON・X-Desk: 1・同一 origin）だけ。すべて case_events に担当者のメール付きで追記する。
-   - 本文・連絡先はログに書かない。AI は使わない（段階2以降）。 */
+   - 本文・連絡先はログに書かない。AI 下書き（段階2a、src/drafts.js）は AI_DRAFTS=on と AI の接続がある時だけ動き、送らない。 */
+import { aiStatus, makeDraft, decideDraft, reportSerious, resume } from './drafts.js';
 
 export const DESK_PATH = '/api/desk';
 const STATUSES = ['new', 'assigned', 'replied', 'resolved'];
@@ -77,18 +78,40 @@ export async function handleDesk(request, env, deps) {
     return json({ ok: true, me: who.email, cases: rows.results || [] });
   }
   if (request.method === 'GET' && rest === '/metrics') return json({ ok: true, ...(await metrics(db, tenants, deps.now())) });
-  const m = /^\/cases\/(R-\d{8}-[A-Z2-9]{8})$/.exec(rest);
+  if (request.method === 'GET' && rest === '/ai-status') return json({ ok: true, status: await aiStatus(db, env, deps, tenants) });
+  if (request.method === 'POST' && rest === '/ai/resume') {
+    const b = await mutating(request, url); if (b.error) return json({ ok: false, error: b.error }, b.status);
+    const r = await resume(db, env, deps, who.email, b.body || {});
+    log({ event: 'desk', ok: r.ok, action: 'ai_resume', error: r.error });
+    return json(r, r.ok ? 200 : r.error === 'not_authorized' ? 403 : 400);
+  }
+  const m = /^\/cases\/(R-\d{8}-[A-Z2-9]{8})(\/ai)?$/.exec(rest);
   if (!m) return json({ ok: false, error: 'not_found' }, 404);
   const row = await db.prepare('SELECT * FROM cases WHERE id = ?').bind(m[1]).first();
   if (!row || !tenants.includes(row.tenant)) return json({ ok: false, error: 'not_found' }, 404);   // 他社の受付は存在も明かさない
+  if (m[2]) {   // AI 下書き（段階2a）
+    if (request.method === 'GET') {
+      if (env.AI_DRAFTS !== 'on') return json({ ok: true, drafts: [] });   // 機能オフの間は表を読まない
+      const d = await db.prepare('SELECT id, model, guide_id, draft, reasons, created_at, created_by, outcome, edited_chars FROM ai_drafts WHERE case_id = ? ORDER BY created_at').bind(row.id).all();
+      return json({ ok: true, drafts: d.results || [] });
+    }
+    if (request.method !== 'POST') return json({ ok: false, error: 'method' }, 405);
+    const b = await mutating(request, url); if (b.error) return json({ ok: false, error: b.error }, b.status);
+    const op = b.body && b.body.op; let r;
+    if (op === 'draft') r = await makeDraft(db, env, deps, row, who.email);
+    else if (op === 'decide') r = await decideDraft(db, deps, row, String(b.body.draft_id || ''), who.email, b.body.outcome, b.body.edited_chars);
+    else if (op === 'report') r = await reportSerious(db, deps, row, who.email, b.body);
+    else return json({ ok: false, error: 'op' }, 400);
+    log({ event: 'desk', ok: r.ok, action: 'ai_' + op, case: row.id, error: r.error });
+    return json(r, r.ok ? 200 : r.error === 'stale' || r.error === 'ai_stopped' || r.error === 'ai_off' || r.error === 'purged' ? 409 : 400);
+  }
   if (request.method === 'GET') {
     const ev = await db.prepare('SELECT at, actor, kind, detail FROM case_events WHERE case_id = ? ORDER BY at, rowid').bind(row.id).all();
     return json({ ok: true, case: row, events: ev.results || [] });
   }
   if (request.method !== 'POST') return json({ ok: false, error: 'method' }, 405);
-  // 変更は同一 origin・JSON・独自ヘッダの 3 つがそろったときだけ（他サイトからの送信を拒否）
-  if (request.headers.get('X-Desk') !== '1' || request.headers.get('Origin') !== url.origin || !(request.headers.get('Content-Type') || '').startsWith('application/json')) return json({ ok: false, error: 'csrf' }, 403);
-  let body; try { body = await request.json(); } catch (err) { return json({ ok: false, error: 'json' }, 400); }
+  const mb = await mutating(request, url); if (mb.error) return json({ ok: false, error: mb.error }, mb.status);
+  const body = mb.body;
   const action = body && body.action;
   if (!Object.prototype.hasOwnProperty.call(ACTIONS, action)) return json({ ok: false, error: 'action' }, 400);
   const note = typeof body.note === 'string' ? body.note.slice(0, NOTE_MAX) : '';
@@ -111,6 +134,12 @@ export async function handleDesk(request, env, deps) {
   if (next && Number((out[0] && out[0].meta && out[0].meta.changes) ?? (out[0] && out[0].changes) ?? 0) !== 1) return json({ ok: false, error: 'stale' }, 409);
   log({ event: 'desk', ok: true, action, case: row.id });
   return json({ ok: true });
+}
+
+// 変更は同一 origin・JSON・独自ヘッダの 3 つがそろったときだけ（他サイトからの送信を拒否）
+async function mutating(request, url) {
+  if (request.headers.get('X-Desk') !== '1' || request.headers.get('Origin') !== url.origin || !(request.headers.get('Content-Type') || '').startsWith('application/json')) return { error: 'csrf', status: 403 };
+  try { return { body: await request.json() }; } catch (err) { return { error: 'json', status: 400 }; }
 }
 
 /* 効果（買い手が自分の数字で価値を確かめる欄、売れる構造 S5）。直近 30 日、所属企業の受付だけ。
@@ -157,7 +186,17 @@ el('p',{},'お名前: '+c.name+(c.person?'　ご担当者: '+c.person:'')),el('p
 const note=el('textarea',{'aria-label':'メモ'});const acts=el('div',{class:'acts'});
 const go=a=>async()=>{const r=await api('/cases/'+c.id,{method:'POST',headers:{'Content-Type':'application/json','X-Desk':'1'},body:JSON.stringify({action:a,expect:c.status,note:note.value})});if(!r.ok)alert(r.error==='stale'?'ほかの人が先に更新しました。表示を更新します。':'操作できませんでした: '+r.error);show(c.id)};
 acts.append(el('button',{class:'pk',on:go('assign')},'自分が担当する'),el('button',{on:go('reply')},'返信した'),el('button',{on:go('resolve')},'解決'),el('button',{on:go('reopen')},'新規に戻す'),el('button',{on:go('note')},'メモを残す'));
-d.append(note,acts,el('h3',{},'記録'));const ol=el('ol');for(const e of j.events)ol.append(el('li',{},at(e.at)+'　'+e.actor+'　'+e.kind+(e.detail?'　'+e.detail:'')));d.append(ol)}
+d.append(note,acts,el('h3',{},'記録'));const ol=el('ol');for(const e of j.events)ol.append(el('li',{},at(e.at)+'　'+(e.actor==='system'?'自動':e.actor)+'　'+(K[e.kind]||e.kind)+(e.detail?'　'+(e.actor==='system'?dt(e.detail):e.detail):'')));d.append(ol);ai(c,d)}
+const AS={on:'利用できます',off:'使っていません',stopped:'停止中（重大な誤りの報告による）'},OC={used:'そのまま使った',edited:'直して使った',rejected:'使わなかった'};
+const post=(p,b)=>api(p,{method:'POST',headers:{'Content-Type':'application/json','X-Desk':'1'},body:JSON.stringify(b)});
+async function ai(c,d){const st=(await api('/ai-status')).status||{};const s=st[c.tenant]||{state:'off'};const box=el('div');d.append(el('h3',{},'AI の返信下書き（送信はしません）'),el('p',{class:s.state==='stopped'?'warn':''},'状態: '+AS[s.state]+(s.state==='stopped'?'　'+at(s.since)+'から　範囲: '+(s.scope==='*'?'全企業':s.scope):'')),box);
+const j=await api('/cases/'+c.id+'/ai');for(const x of j.drafts||[]){const t=el('textarea',{'aria-label':'下書き'});t.value=x.draft;const a=el('div',{class:'acts'});
+if(!x.outcome)for(const o of['used','edited','rejected'])a.append(el('button',{on:async()=>{const r=await post('/cases/'+c.id+'/ai',{op:'decide',draft_id:x.id,outcome:o,edited_chars:o==='edited'?Math.abs(t.value.length-x.draft.length):0});if(!r.ok)alert('記録できませんでした: '+r.error);show(c.id)}},OC[o]));
+a.append(el('button',{class:'pk',on:async()=>{const why=prompt('重大な誤りの内容（AI の下書きは直ちにこの企業で止まります）');if(!why)return;const r=await post('/cases/'+c.id+'/ai',{op:'report',draft_id:x.id,reason:why});if(!r.ok)alert('報告できませんでした: '+r.error);show(c.id)}},'重大な誤りを報告'));
+box.append(el('p',{},at(x.created_at)+'　'+(x.guide_id?'案内文 '+x.guide_id+' を土台':'案内文なし（担当者が判断）')+(x.outcome?'　'+OC[x.outcome]:'')),t,el('p',{class:/^要確認/.test(x.reasons||'')?'warn':''},'根拠: '+(x.reasons||'—')),a)}
+if(s.state==='on'&&c.message)box.append(el('div',{class:'acts'},el('button',{on:async()=>{const r=await post('/cases/'+c.id+'/ai',{op:'draft'});if(!r.ok)alert('下書きを作れませんでした: '+r.error);show(c.id)}},'下書きを作る')))}
+const K={received:'受付',mail_copy:'控えメール',assigned:'担当',replied:'返信済み',resolved:'解決',note:'メモ',purged:'本文・連絡先を削除',ai_draft:'AI 下書き',ai_outcome:'AI 下書きの採否',ai_stop:'AI 下書きを停止'};
+const dt=v=>v==='verified'?'検証済み':v==='unverified'?'未検証':v.startsWith('accepted')?'送信を受理':v==='failed'?'送信失敗':v==='unknown'?'結果不明':v==='unknown:stale'?'結果不明（送信中のまま10分）':v.startsWith('retention ')?'保持期間 '+v.slice(10).replace('d','日')+' 経過':v;
 const dur=ms=>ms==null?'—':ms<3600000?Math.round(ms/60000)+'分':(ms/3600000).toFixed(1)+'時間';
 async function kpi(){const k=await api('/metrics');if(!k.ok)return;document.getElementById('kpi').textContent='直近'+k.days+'日　受付 '+k.received+'件　未解決 '+k.open+'件　初回返信 中央値 '+dur(k.first_reply_median_ms)+'　解決 中央値 '+dur(k.resolve_median_ms)+(k.mail_unknown?'　控え結果不明 '+k.mail_unknown+'件':'')}
 filters();list();kpi();
